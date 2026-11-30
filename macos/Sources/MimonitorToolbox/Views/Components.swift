@@ -58,11 +58,19 @@ extension View {
 
 struct SectionCard<Content: View>: View {
     let title: String
+    var warning: String? = nil
     @ViewBuilder let content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(title).font(.headline)
+            HStack(spacing: 6) {
+                Text(title).font(.headline)
+                if let warning {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .foregroundColor(.red)
+                        .help(warning)
+                }
+            }
             content
         }
         .padding(16)
@@ -101,10 +109,11 @@ struct ButtonGroupSection: View {
     let options: [Option]
     let selectedValue: Int
     var hint: String? = nil
+    var syncWarning: String? = nil
     let onSelect: (Int) -> Void
 
     var body: some View {
-        SectionCard(title: title) {
+        SectionCard(title: title, warning: syncWarning) {
             if options.count == 2 {
                 // 两项铺满整行会变成一根很宽的分段条，改回原来的两个按钮。
                 HStack(spacing: 8) {
@@ -261,6 +270,7 @@ struct SliderRow: View {
     let range: ClosedRange<Double>
     let trackRange: ClosedRange<Double>?
     let externalValue: Int
+    var syncWarning: Bool = false
     let onCommit: (Int) -> Void
 
     @State private var value: Double
@@ -269,18 +279,29 @@ struct SliderRow: View {
          range: ClosedRange<Double>,
          trackRange: ClosedRange<Double>? = nil,
          externalValue: Int,
+         syncWarning: Bool = false,
          onCommit: @escaping (Int) -> Void) {
         self.title = title
         self.range = range
         self.trackRange = trackRange
         self.externalValue = externalValue
+        self.syncWarning = syncWarning
         self.onCommit = onCommit
         self._value = State(initialValue: min(max(Double(externalValue), range.lowerBound), range.upperBound))
     }
 
     var body: some View {
         HStack(spacing: 12) {
-            Text(title).frame(width: 96, alignment: .leading)
+            HStack(spacing: 4) {
+                Text(title)
+                if syncWarning {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.caption)
+                        .foregroundColor(.red)
+                        .help("多屏同步中，此子项未纳入同步列表，将仅在本机生效")
+                }
+            }
+            .frame(width: 96, alignment: .leading)
             FastSlider(value: $value, range: range, trackRange: trackRange, step: 1) { v in
                 onCommit(Int(v))
             }

@@ -94,7 +94,8 @@ extension AppState {
     }
 
     /// 多显示器模式：连接指定 IP（不断开其他已连设备）。
-    func connectMultiDevice(ip rawIP: String) {
+    /// `switchTo` 为 true 时连接成功后强制切换控制目标（菜单栏/设备列表显式切换用）。
+    func connectMultiDevice(ip rawIP: String, switchTo: Bool = false) {
         let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !ip.isEmpty else { log("请输入显示器 IP 地址"); return }
 
@@ -161,6 +162,11 @@ extension AppState {
                     updated.status = .connected(detail)
                     self.multiDevicePool.upsert(updated)
                     self.sessionClients[ip] = client
+                    // 同步开启时，新连上的屏自动纳入同步目标
+                    if self.multiDeviceSyncEnabled, ip != self.adb.ip, !self.syncTargetIPs.contains(ip) {
+                        self.syncTargetIPs.insert(ip)
+                        self.persistSyncTargets()
+                    }
 
                     if !model.isEmpty { self.scannedDeviceModels[ip] = model }
                     if !self.scannedDevices.contains(ip) {
@@ -170,8 +176,8 @@ extension AppState {
                     self.log("[多屏] 已连接: \(detail)" + (self.connectionMode == .daemon
                         ? (daemonReady ? "（Daemon 就绪）" : "（标准 ADB 回退）") : ""))
 
-                    // 若当前还没有活跃已连接设备，自动激活这台
-                    if !self.isConnected || self.adb.ip == ip {
+                    // 若当前还没有活跃已连接设备，或显式要求切换，则激活这台
+                    if switchTo || !self.isConnected || self.adb.ip == ip {
                         self.activateMultiDeviceSession(ip: ip)
                     }
                 }
@@ -191,8 +197,8 @@ extension AppState {
         guard !ip.isEmpty else { return }
         guard let targetSession = multiDevicePool.sessions[ip],
               let targetClient = sessionClients[ip] else {
-            // 尚未连接则直接发起连接
-            connectMultiDevice(ip: ip)
+            // 尚未连接则直接发起连接，并在连上后切换到该屏
+            connectMultiDevice(ip: ip, switchTo: true)
             return
         }
 
@@ -239,15 +245,16 @@ extension AppState {
 
         log("[多屏] 已切换控制目标至 \(deviceDisplayLabel(forIP: ip))")
 
-        // 4. 若该设备尚未拉取页面数据，按需刷新
-        if targetSession.isConnected && targetSession.loadedPages.isEmpty {
-            self.refreshPage("picture")
-            self.refreshPage("game")
-            self.refreshPage("source")
-            self.pollHdrState(force: true)
-            self.check4KState()
-            self.checkGuardian()
-            self.refreshMediaVolumeState()
+        // 4. 按需刷新：从未拉取过、或被同步调节失效的页面都要重读
+        if targetSession.isConnected {
+            let stale = ["picture", "game", "source"].filter { !targetSession.loadedPages.contains($0) }
+            if !stale.isEmpty {
+                for page in stale { self.refreshPage(page) }
+                self.pollHdrState(force: true)
+                self.check4KState()
+                self.checkGuardian()
+                self.refreshMediaVolumeState()
+            }
         }
     }
 
@@ -308,24 +315,37 @@ extension AppState {
     }
 
     /// 同步调节：当开启「同步调节全部已连显示器」时，将写入并发下发到其余已连会话。
+    /// `work` 收到目标 client 与其会话快照（值类型，主线程读取后传入，后台安全），
+    /// 供调用方按目标自身状态解析写入值（如画面模式需按各屏 SDR/HDR 分别落槽）。
+    /// `invalidatingPages` 写入后从目标会话缓存剔除这些页，切换过去时按需重读，
+    /// 避免同步改了硬件但 UI 仍显示旧值。
     func broadcastToOtherConnectedSessions(
         description: String,
-        work: @escaping (AdbClient) -> Void
+        invalidatingPages: [String] = [],
+        work: @escaping (AdbClient, DeviceSession) -> Void
     ) {
         guard multiDeviceModeEnabled, multiDeviceSyncEnabled else { return }
         let activeIP = adb.ip
-        let targets: [(String, AdbClient)] = multiDevicePool.connectedIPs.compactMap { ip in
-            guard ip != activeIP, let client = sessionClients[ip] else { return nil }
-            return (ip, client)
+        // 只向「同步目标」多选中的屏下发（未勾选的不接收同步）。
+        let targets: [(String, AdbClient, DeviceSession)] = multiDevicePool.connectedIPs.compactMap { ip in
+            guard ip != activeIP, syncTargetIPs.contains(ip), let client = sessionClients[ip],
+                  let session = multiDevicePool.sessions[ip] else { return nil }
+            return (ip, client, session)
         }
         guard !targets.isEmpty else { return }
 
-        for (ip, client) in targets {
+        for (ip, client, session) in targets {
             DispatchQueue.global(qos: .userInitiated).async {
-                work(client)
+                work(client, session)
             }
-            // 仅在调试或必要时记录，避免滑块拖动刷屏
-            _ = (ip, description)
+            if !invalidatingPages.isEmpty {
+                var updated = session
+                updated.loadedPages.subtract(invalidatingPages)
+                multiDevicePool.upsert(updated)
+            }
+            // 主同步下目标屏跟随活跃屏写入 → 退出它自己的预设（同步 A 状态）。
+            setDevicePreset(ip: ip, id: nil)
         }
+        _ = description
     }
 }

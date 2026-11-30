@@ -25,7 +25,9 @@ struct PictureView: View {
                 }
 
                 // 画面模式
-                SectionCard(title: "画面模式") {
+                SectionCard(title: "画面模式",
+                            warning: state.isSyncItemExcluded("picture_mode")
+                                ? "多屏同步中，画面模式未纳入同步列表，将仅在本机生效" : nil) {
                     VStack(alignment: .leading, spacing: 10) {
                         HStack(spacing: 10) {
                             SegmentedOptionPicker(
@@ -58,64 +60,78 @@ struct PictureView: View {
 
                 // 滑条
                 SliderRow(title: "背光", range: 1...100, trackRange: 0...100,
-                          externalValue: state.intValue("picture_backlight", default: 50)) { v in
+                          externalValue: state.intValue("picture_backlight", default: 50),
+                          syncWarning: state.isSyncItemExcluded("backlight")) { v in
                     state.setPictureSlider(title: "背光", value: v,
                                            jniKey: "g_disp__disp_back_light",
-                                           settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"])
+                                           settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
+                                           syncItem: "backlight")
                 }
                 SliderRow(title: "黑色级别", range: 0...100,
-                          externalValue: state.intValue("picture_brightness", default: 50)) { v in
+                          externalValue: state.intValue("picture_brightness", default: 50),
+                          syncWarning: state.isSyncItemExcluded("black_level")) { v in
                     state.setPictureSlider(title: "黑色级别", value: v, jniKey: nil,
-                                           settingsKeys: ["picture_brightness"])
+                                           settingsKeys: ["picture_brightness"], syncItem: "black_level")
                 }
                 SliderRow(title: "对比度", range: 0...100,
-                          externalValue: state.intValue("picture_contrast", default: 50)) { v in
+                          externalValue: state.intValue("picture_contrast", default: 50),
+                          syncWarning: state.isSyncItemExcluded("contrast")) { v in
                     state.setPictureSlider(title: "对比度", value: v, jniKey: nil,
-                                           settingsKeys: ["picture_contrast"])
+                                           settingsKeys: ["picture_contrast"], syncItem: "contrast")
                 }
                 SliderRow(title: "饱和度", range: 0...100,
-                          externalValue: state.intValue("picture_saturation", default: 50)) { v in
+                          externalValue: state.intValue("picture_saturation", default: 50),
+                          syncWarning: state.isSyncItemExcluded("saturation")) { v in
                     state.setPictureSlider(title: "饱和度", value: v, jniKey: nil,
-                                           settingsKeys: ["picture_saturation"])
+                                           settingsKeys: ["picture_saturation"], syncItem: "saturation")
                 }
                 SliderRow(title: "色调", range: 0...100,
-                          externalValue: state.intValue("picture_hue", default: 50)) { v in
+                          externalValue: state.intValue("picture_hue", default: 50),
+                          syncWarning: state.isSyncItemExcluded("hue")) { v in
                     state.setPictureSlider(title: "色调", value: v, jniKey: nil,
-                                           settingsKeys: ["picture_hue"])
+                                           settingsKeys: ["picture_hue"], syncItem: "hue")
                 }
                 SliderRow(title: "锐度", range: 0...100,
-                          externalValue: state.intValue("picture_sharpness", default: 50)) { v in
+                          externalValue: state.intValue("picture_sharpness", default: 50),
+                          syncWarning: state.isSyncItemExcluded("sharpness")) { v in
                     state.setPictureSlider(title: "锐度", value: v, jniKey: nil,
-                                           settingsKeys: ["picture_sharpness"])
+                                           settingsKeys: ["picture_sharpness"], syncItem: "sharpness")
                 }
 
                 // 色温
                 ButtonGroupSection(title: "色温", options: OptionLists.colorTemp,
-                                   selectedValue: state.intValue("picture_color_temperature", default: 1)) { v in
+                                   selectedValue: state.intValue("picture_color_temperature", default: 1),
+                                   syncWarning: state.isSyncItemExcluded("color_temperature")
+                                       ? "多屏同步中，色温未纳入同步列表，将仅在本机生效" : nil) { v in
                     state.setColorTemp(v)
                 }
 
                 // 自定义色温才显示增益
                 if state.isCustomColorTemp {
                     SliderRow(title: "红色增益", range: 524...1524,
-                              externalValue: state.intValue("picture_red_gain", default: 1024)) { v in
+                              externalValue: state.intValue("picture_red_gain", default: 1024),
+                              syncWarning: state.isSyncItemExcluded("color_gain")) { v in
                         state.setColorGain(title: "红色增益", settingsKey: "picture_red_gain",
                                            jniKey: "g_video__clr_gain_r", value: v)
                     }
                     SliderRow(title: "绿色增益", range: 524...1524,
-                              externalValue: state.intValue("picture_green_gain", default: 1024)) { v in
+                              externalValue: state.intValue("picture_green_gain", default: 1024),
+                              syncWarning: state.isSyncItemExcluded("color_gain")) { v in
                         state.setColorGain(title: "绿色增益", settingsKey: "picture_green_gain",
                                            jniKey: "g_video__clr_gain_g", value: v)
                     }
                     SliderRow(title: "蓝色增益", range: 524...1524,
-                              externalValue: state.intValue("picture_blue_gain", default: 1024)) { v in
+                              externalValue: state.intValue("picture_blue_gain", default: 1024),
+                              syncWarning: state.isSyncItemExcluded("color_gain")) { v in
                         state.setColorGain(title: "蓝色增益", settingsKey: "picture_blue_gain",
                                            jniKey: "g_video__clr_gain_b", value: v)
                     }
                 }
 
                 ButtonGroupSection(title: "精密控光", options: OptionLists.localDimming,
-                                   selectedValue: state.intValue("picture_local_dimming", default: 3)) { v in
+                                   selectedValue: state.intValue("picture_local_dimming", default: 3),
+                                   syncWarning: state.isSyncItemExcluded("local_dimming")
+                                       ? "多屏同步中，精密控光未纳入同步列表，将仅在本机生效" : nil) { v in
                     state.setLocalDimming(v)
                 }
 

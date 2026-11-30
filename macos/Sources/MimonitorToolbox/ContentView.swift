@@ -95,7 +95,7 @@ struct ContentView: View {
                 }
             }
         }
-        .alert("预设与自动任务", isPresented: Binding(
+        .alert("预设应用错误", isPresented: Binding(
             get: { state.presetError != nil },
             set: { if !$0 { state.presetError = nil } }
         )) {

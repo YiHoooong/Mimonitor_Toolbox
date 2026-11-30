@@ -44,7 +44,10 @@ extension AppState {
 
     func updateAutomaticTaskStatus() {
         let wanted = PresetSchedule.activeTask(presetConfiguration.tasks, minute: currentMinute())
-        if let session = presetConfiguration.session, session.deviceIdentity != adb.ip, isConnected {
+        if multiDeviceModeEnabled, let wanted, !wanted.targetIPs.isEmpty {
+            let name = presetConfiguration.presets.first { $0.id == wanted.presetID }?.name ?? "无预设"
+            automaticTaskStatus = "当前时段：\(wanted.start)–\(wanted.end) · \(name)（指定 \(wanted.targetIPs.count) 屏）"
+        } else if let session = presetConfiguration.session, session.deviceIdentity != adb.ip, isConnected {
             automaticTaskStatus = "等待原显示器 \(session.deviceIdentity)，不会向当前设备还原"
         } else if let wanted {
             let name = presetConfiguration.presets.first { $0.id == wanted.presetID }?.name ?? "无预设"
@@ -63,9 +66,15 @@ extension AppState {
            !presetConfiguration.applicationIncomplete {
             schedulePresetSave(id: id, request: connectionIntent.generation, revision: pictureEditRevision, delay: 1.2)
         }
-        if let session = presetConfiguration.session, session.deviceIdentity != adb.ip { return }
         let minute = currentMinute()
         let wanted = PresetSchedule.activeTask(presetConfiguration.tasks, minute: minute)
+        // 多屏 + 指定屏幕：到点向这些在线屏幕扇出，不走单屏会话/还原逻辑；未指定则跳过（多屏无“当前屏”回退）。
+        if multiDeviceModeEnabled, let wanted {
+            if wanted.targetIPs.isEmpty { return }
+            runMultiTargetTask(wanted, minute: minute)
+            return
+        }
+        if let session = presetConfiguration.session, session.deviceIdentity != adb.ip { return }
         if let wanted {
             if presetConfiguration.session?.taskID == wanted.id,
                presetConfiguration.session?.appliedTargetID == wanted.presetID,
@@ -81,6 +90,45 @@ extension AppState {
             // The device queue may have been busy. Do not execute a window that already ended.
             try engine.reconcile(minute: self.currentMinute(), device: device,
                                  isHDR: HDRDetector.isHDR(pictureMode: self.currentValues["picture_mode"]))
+        }
+    }
+
+    /// 多屏指定屏幕任务：时段起点幂等，向勾选且在线的屏幕逐台应用预设（不管理单屏会话/还原）。
+    private func runMultiTargetTask(_ task: ScheduledPresetTask, minute: Int) {
+        guard let occurrence = PresetSchedule.occurrenceStart(task, minute: minute) else { return }
+        if multiTaskAppliedOccurrence[task.id] == occurrence { return }
+        guard task.presetID != PicturePreset.baselineID,
+              let values = presetConfiguration.presets.first(where: { $0.id == task.presetID })?.values,
+              !values.isEmpty else { return }
+        let targets: [(String, AdbClient)] = task.targetIPs.compactMap { ip in
+            guard let client = sessionClients[ip],
+                  let session = multiDevicePool.sessions[ip], session.isConnected else { return nil }
+            if task.deferWhileHDR,
+               HDRDetector.isHDR(pictureMode: session.currentValues["picture_mode"]) { return nil }
+            return (ip, client)
+        }
+        guard !targets.isEmpty else { return }  // 全离线或全被 HDR 延迟：下一轮再判断
+        multiTaskAppliedOccurrence[task.id] = occurrence
+        let name = presetConfiguration.presets.first { $0.id == task.presetID }?.name ?? "预设"
+        let presetID = task.presetID
+        deviceQueue.async {
+            for (ip, client) in targets {
+                let device = AdbPresetDevice(adb: client, identity: ip)
+                do {
+                    let report = try device.apply(values)
+                    DispatchQueue.main.async {
+                        self.log("[自动任务·\(ip)] 应用 \(name)：\(report.summary)")
+                        self.setDevicePreset(ip: ip, id: presetID)
+                        var updated = self.multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
+                        updated.loadedPages.subtract(["picture", "game", "source"])
+                        self.multiDevicePool.upsert(updated)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.log("[自动任务·\(ip)] 应用 \(name) 失败：\(error.localizedDescription)")
+                    }
+                }
+            }
         }
     }
 
@@ -100,6 +148,88 @@ extension AppState {
                            switchHUDTitle: "预设：\(name)") { engine, device in
             guard let device else { throw PresetError("请先连接显示器") }
             try engine.apply(id: id, device: device)
+        }
+    }
+    /// 把预设应用到指定屏幕集合（仅多屏模式）：活跃屏走引擎（保留基线/自动保存），其余屏直写并记录“当前预设”。
+    func applyPresetToDevices(id: String, ips: [String]) {
+        guard multiDeviceModeEnabled else {
+            if ips.contains(adb.ip) { applyPreset(id: id) }
+            return
+        }
+        guard let preset = presetConfiguration.presets.first(where: { $0.id == id }) else { return }
+        let values = preset.values
+        let wantsActive = ips.contains(adb.ip)
+        let others: [(String, AdbClient)] = ips.compactMap { ip in
+            guard ip != adb.ip, let client = sessionClients[ip],
+                  multiDevicePool.sessions[ip]?.isConnected == true else { return nil }
+            return (ip, client)
+        }
+        for (ip, _) in others { setDevicePreset(ip: ip, id: id) }
+        if wantsActive, isConnected {
+            applyPreset(id: id)   // 引擎路径，完成时会同步活跃屏标记
+        }
+        guard !others.isEmpty else { return }
+        let name = preset.name
+        let needBaselineIPs = others.map(\.0).filter { deviceBaselines[$0] == nil }
+        deviceQueue.async {
+            // 首次向非活跃屏写入预设前，捕获它当前状态作为「无预设」基线，供之后按屏还原。
+            for (ip, client) in others where needBaselineIPs.contains(ip) {
+                let d = AdbPresetDevice(adb: client, identity: ip)
+                if let base = try? d.capture(), !base.isEmpty {
+                    DispatchQueue.main.async { self.setDeviceBaseline(ip: ip, values: base) }
+                }
+            }
+            for (ip, client) in others {
+                let device = AdbPresetDevice(adb: client, identity: ip)
+                do {
+                    let report = try device.apply(values)
+                    DispatchQueue.main.async {
+                        self.log("[预设·\(ip)] 应用 \(name)：\(report.summary)")
+                        var updated = self.multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
+                        updated.loadedPages.subtract(["picture", "game", "source"])
+                        self.multiDevicePool.upsert(updated)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.log("[预设·\(ip)] 应用 \(name) 失败：\(error.localizedDescription)")
+                    }
+                }
+            }
+        }
+    }
+
+    /// 把预设应用到指定屏幕集合...（多屏「无预设」按屏还原）。
+    func restoreBaselineToDevices(ips: [String]) {
+        guard multiDeviceModeEnabled else {
+            if ips.contains(adb.ip) || ips.isEmpty { restoreBaseline() }
+            return
+        }
+        if ips.contains(adb.ip), isConnected { restoreBaseline() }  // 活跃屏走引擎基线
+        let others = ips.filter { $0 != adb.ip }
+        let targets: [(String, AdbClient, [String: String])] = others.compactMap { ip in
+            guard let client = sessionClients[ip], multiDevicePool.sessions[ip]?.isConnected == true,
+                  let base = deviceBaselines[ip], !base.isEmpty else { return nil }
+            return (ip, client, base)
+        }
+        for ip in others { setDevicePreset(ip: ip, id: nil) }
+        guard !targets.isEmpty else { return }
+        deviceQueue.async {
+            for (ip, client, base) in targets {
+                let device = AdbPresetDevice(adb: client, identity: ip)
+                do {
+                    let report = try device.apply(base)
+                    DispatchQueue.main.async {
+                        self.log("[无预设·\(ip)] 还原基线：\(report.summary)")
+                        var updated = self.multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
+                        updated.loadedPages.subtract(["picture", "game", "source"])
+                        self.multiDevicePool.upsert(updated)
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.log("[无预设·\(ip)] 还原基线失败：\(error.localizedDescription)")
+                    }
+                }
+            }
         }
     }
     func restoreBaseline(edit: Bool = false) {
@@ -243,6 +373,7 @@ extension AppState {
 
             DispatchQueue.main.async {
                 self.presetConfiguration = configuration
+                self.syncActivePresetMark()
                 self.isPresetOperationInFlight = false
                 self.isPresetBusy = false
                 self.presetOperationText = ""

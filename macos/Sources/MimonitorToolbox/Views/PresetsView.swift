@@ -6,6 +6,10 @@ struct PresetsView: View {
     @State private var editor: PresetNameRequest?
     @State private var deleting: PicturePreset?
     @State private var showDelete = false
+    @State private var pendingApply: PendingApply?
+
+    private enum ApplyKind: Equatable { case preset(String); case baseline }
+    private struct PendingApply: Identifiable { let id = UUID(); let kind: ApplyKind; let title: String }
 
     var body: some View {
         ScrollView {
@@ -20,22 +24,28 @@ struct PresetsView: View {
                         .foregroundColor(.secondary)
                 }
                 PresetCard(title: "无预设", summary: "不使用任何预设，仅修改当前显示器状态",
-                           isCurrent: baselineIsCurrent, applicationIncomplete: false,
+                           currentOn: currentOn(nil), applicationIncomplete: false,
                            showInMenuBar: menuBarBinding(PicturePreset.baselineID),
                            canEnableMenuBar: state.presetConfiguration.canEnableMenuBarPreset(id: PicturePreset.baselineID)) {
                     Button { state.restoreBaseline(edit: true) } label: {
                         Text("编辑画面").frame(width: 64)
                     }
                     .disabled(!state.isConnected || (!baselineIsCurrent && !state.canRestoreBaseline))
-                    Button { state.restoreBaseline() } label: {
+                    Button {
+                        if state.multiDeviceModeEnabled {
+                            pendingApply = PendingApply(kind: .baseline, title: "无预设")
+                        } else { state.restoreBaseline() }
+                    } label: {
                         Text("应用").frame(width: 48)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(!state.canRestoreBaseline || baselineIsCurrent)
+                    .disabled(state.multiDeviceModeEnabled
+                              ? state.onlineScreenIPs.isEmpty
+                              : (!state.canRestoreBaseline || baselineIsCurrent))
                 }
                 ForEach(state.presetConfiguration.presets) { preset in
                     PresetCard(title: preset.name, summary: summary(preset),
-                               isCurrent: state.isConnected && state.activePresetID == preset.id && !state.presetConfiguration.applicationIncomplete,
+                               currentOn: currentOn(preset.id),
                                applicationIncomplete: state.activePresetID == preset.id && state.presetConfiguration.applicationIncomplete,
                                showInMenuBar: menuBarBinding(preset.id),
                                canEnableMenuBar: state.presetConfiguration.canEnableMenuBarPreset(id: preset.id)) {
@@ -56,11 +66,17 @@ struct PresetsView: View {
                             Text("编辑画面").frame(width: 64)
                         }
                         .disabled(!state.isConnected)
-                        Button { state.applyPreset(id: preset.id) } label: {
+                        Button {
+                            if state.multiDeviceModeEnabled {
+                                pendingApply = PendingApply(kind: .preset(preset.id), title: preset.name)
+                            } else { state.applyPreset(id: preset.id) }
+                        } label: {
                             Text("应用").frame(width: 48)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(!state.isConnected || (state.activePresetID == preset.id && !state.presetConfiguration.applicationIncomplete))
+                        .disabled(state.multiDeviceModeEnabled
+                                  ? state.onlineScreenIPs.isEmpty
+                                  : (!state.isConnected || (state.activePresetID == preset.id && !state.presetConfiguration.applicationIncomplete)))
                     }
                 }
                 Button {
@@ -86,6 +102,26 @@ struct PresetsView: View {
         } message: { preset in
             Text("删除「\(preset.name)」及引用它的自动任务。正在使用时会先切回无预设；若它是任务结束后的返回目标，届时改回无预设。")
         }
+        .confirmationDialog(pendingApply.map { "「\($0.title)」应用到哪些屏幕？" } ?? "",
+                            isPresented: Binding(
+                                get: { pendingApply != nil },
+                                set: { if !$0 { pendingApply = nil } }),
+                            titleVisibility: .visible) {
+            Button("全部应用（\(state.onlineScreenIPs.count) 台）") { applyPending(state.onlineScreenIPs) }
+            ForEach(state.onlineScreenIPs, id: \.self) { ip in
+                Button("仅 \(state.deviceDisplayLabel(forIP: ip))") { applyPending([ip]) }
+            }
+            Button("取消", role: .cancel) { pendingApply = nil }
+        }
+    }
+
+    private func applyPending(_ ips: [String]) {
+        guard let pending = pendingApply else { return }
+        pendingApply = nil
+        switch pending.kind {
+        case .preset(let id): state.applyPresetToDevices(id: id, ips: ips)
+        case .baseline: state.restoreBaselineToDevices(ips: ips)
+        }
     }
 
     private var baselineIsCurrent: Bool {
@@ -97,6 +133,10 @@ struct PresetsView: View {
             get: { state.presetConfiguration.normalizedMenuBarPresetIDs.contains(id) },
             set: { state.setPresetMenuBarVisibility(id: id, visible: $0) }
         )
+    }
+
+    private func currentOn(_ id: String?) -> [String] {
+        state.devicesUsingPreset(id).map { state.deviceDisplayLabel(forIP: $0) }
     }
 
     private func summary(_ preset: PicturePreset) -> String {
@@ -121,7 +161,8 @@ struct PresetsView: View {
 private struct PresetCard<Actions: View>: View {
     let title: String
     let summary: String
-    let isCurrent: Bool
+    /// 当前正在使用该预设的屏幕显示名（空 = 无屏使用）。
+    let currentOn: [String]
     let applicationIncomplete: Bool
     @Binding var showInMenuBar: Bool
     let canEnableMenuBar: Bool
@@ -131,9 +172,10 @@ private struct PresetCard<Actions: View>: View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 12) {
                 Text(title).font(.headline).lineLimit(1)
-                if isCurrent {
-                    Label("当前使用", systemImage: "checkmark.circle.fill")
-                        .font(.callout).foregroundColor(.blue).fixedSize()
+                if !currentOn.isEmpty {
+                    Label("当前使用：\(currentOn.joined(separator: "、"))", systemImage: "checkmark.circle.fill")
+                        .font(.callout).foregroundColor(.blue)
+                        .fixedSize(horizontal: false, vertical: true)
                 } else if applicationIncomplete {
                     Label("应用未完成", systemImage: "exclamationmark.circle.fill")
                         .font(.callout).foregroundColor(.orange).fixedSize()

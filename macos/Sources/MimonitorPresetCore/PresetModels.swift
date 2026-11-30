@@ -16,15 +16,20 @@ public struct ScheduledPresetTask: Codable, Equatable, Identifiable {
     public var start: String
     public var end: String
     public var enabled: Bool
+    /// 任务名称（可选）。显示在卡片标题，如「自动游戏模式（16:00-18:00)」。旧配置无此键默认 ""。
+    public var name: String
     /// 杜比/HDR 场景下延迟至状态变化后生效（issue #24）。旧配置无此键时默认 false。
     public var deferWhileHDR: Bool
+    /// 指定生效屏幕（IP 列表）。仅多屏模式下生效：到点向这些在线屏幕扇出应用预设。
+    /// 空数组 = 沿用单屏行为（作用于当前活跃屏）。旧配置无此键时默认 []。
+    public var targetIPs: [String]
     public init(id: String = UUID().uuidString, presetID: String, start: String, end: String,
-                enabled: Bool = true, deferWhileHDR: Bool = false) {
+                enabled: Bool = true, name: String = "", deferWhileHDR: Bool = false, targetIPs: [String] = []) {
         self.id = id; self.presetID = presetID; self.start = start; self.end = end
-        self.enabled = enabled; self.deferWhileHDR = deferWhileHDR
+        self.enabled = enabled; self.name = name; self.deferWhileHDR = deferWhileHDR; self.targetIPs = targetIPs
     }
     private enum CodingKeys: String, CodingKey {
-        case id, presetID, start, end, enabled, deferWhileHDR
+        case id, presetID, start, end, enabled, name, deferWhileHDR, targetIPs
     }
     public init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -33,7 +38,9 @@ public struct ScheduledPresetTask: Codable, Equatable, Identifiable {
         start = try c.decode(String.self, forKey: .start)
         end = try c.decode(String.self, forKey: .end)
         enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
         deferWhileHDR = try c.decodeIfPresent(Bool.self, forKey: .deferWhileHDR) ?? false
+        targetIPs = try c.decodeIfPresent([String].self, forKey: .targetIPs) ?? []
     }
     public var isValid: Bool {
         guard !id.isEmpty, !presetID.isEmpty,

@@ -139,4 +139,34 @@ final class AdbPresetDeviceTests: XCTestCase {
             XCTAssertTrue(report.failed.contains { $0.hasPrefix("声音输出:") })
         }
     }
+
+    /// 多屏设备 identity 是 `ip:port`；预设直写用 `-s <serial>`，serial 必须是合法的
+    /// `ip:port`，不能拼成 `ip:port:5555`（否则非活跃屏应用失败）。
+    func testPresetDeviceNormalizesHostPortIdentityToValidSerial() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("preset-serial-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let executable = directory.appendingPathComponent("adb")
+        let log = directory.appendingPathComponent("serials")
+        try Data().write(to: log)
+        let script = """
+        #!/bin/sh
+        if [ "$1" = "-s" ]; then echo "$2" >> '\(log.path)'; fi
+        case "$4" in
+          'settings get global mitv.tvplayer.hdmi.last.source') echo 29 ;;
+          'settings list global') printf '%s\\n' 'picture_mode=14' ;;
+          *batchGet*) printf '%s\\n' 'g_disp__disp_back_light=52' ;;
+        esac
+        exit 0
+        """
+        try script.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let client = AdbClient(adbPath: executable.path)
+        client.ip = "192.168.1.20:5556"
+        let presetDevice = AdbPresetDevice(adb: client, identity: "192.168.1.20:5556")
+        _ = try? presetDevice.capture()
+        let serials = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+        XCTAssertTrue(serials.contains("192.168.1.20:5556"), "应使用合法的 ip:port serial，实际：\(serials)")
+        XCTAssertFalse(serials.contains(":5556:5555"), "不应拼出 ip:port:5555 这种非法 serial")
+    }
 }

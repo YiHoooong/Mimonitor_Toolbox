@@ -27,6 +27,9 @@ final class PresetScheduleTests: XCTestCase {
         let old = #"{"id":"t","presetID":"p","start":"08:00","end":"10:00","enabled":true}"#
         let legacy = try JSONDecoder().decode(ScheduledPresetTask.self, from: Data(old.utf8))
         XCTAssertFalse(legacy.deferWhileHDR)
+        // 新增字段对旧配置的默认值
+        XCTAssertEqual(legacy.name, "")
+        XCTAssertEqual(legacy.targetIPs, [])
         let new = #"{"id":"t","presetID":"p","start":"08:00","end":"10:00","enabled":true,"deferWhileHDR":true}"#
         let modern = try JSONDecoder().decode(ScheduledPresetTask.self, from: Data(new.utf8))
         XCTAssertTrue(modern.deferWhileHDR)

@@ -69,10 +69,17 @@ final class AppState: ObservableObject {
     var adb = AdbClient()
     /// 多显示器同时连接模式（实验性，默认关闭；关闭时与单屏原版行为 100% 一致）
     @Published var multiDeviceModeEnabled: Bool = UserDefaults.standard.bool(forKey: "multi_device_mode_enabled")
-    /// 多显示器模式下是否将高频画面调节（背光/模式/精密控光）同步到所有已连显示器
+    /// 多显示器模式下是否将高频画面调节同步到其他已连显示器
     @Published var multiDeviceSyncEnabled: Bool = UserDefaults.standard.bool(forKey: "multi_device_sync_enabled") {
-        didSet { UserDefaults.standard.set(multiDeviceSyncEnabled, forKey: "multi_device_sync_enabled") }
+        didSet {
+            UserDefaults.standard.set(multiDeviceSyncEnabled, forKey: "multi_device_sync_enabled")
+            if multiDeviceSyncEnabled { seedSyncTargetsIfNeeded() }
+        }
     }
+    /// 同步目标屏多选：只有这些屏会接收主屏的同步写入（活跃屏自身除外）。
+    @Published var syncTargetIPs: Set<String> = AppState.loadStringSet("sync_targets_v1")
+    /// 开机自动连接的设备（仅多屏模式；不影响单屏 saved_ip 行为）。
+    @Published var autoConnectIPs: Set<String> = AppState.loadStringSet("auto_connect_ips_v1")
     @Published var multiDevicePool = MultiDeviceSessionPool()
     var sessionClients: [String: AdbClient] = [:]
     let hotkeyManager = HotkeyManager()
@@ -98,6 +105,132 @@ final class AppState: ObservableObject {
     /// Only accessed on deviceQueue; native mode/reset commands may settle after ADB returns.
     var pictureSettleUntil = Date.distantPast
     var lastAutomaticTaskError = ""
+    /// 多屏指定屏幕任务的幂等记录：taskID → 已应用的时段起点（主线程访问）。
+    var multiTaskAppliedOccurrence: [String: Date] = [:]
+    /// 多屏按设备记录的「当前预设」：IP → 预设ID（缺失=无预设/基线）。
+    /// 用于预设页每屏「当前使用」以及主同步时让目标屏"退出预设"。
+    @Published var devicePresets: [String: String] = AppState.loadDevicePresets()
+    static func loadDevicePresets() -> [String: String] {
+        guard let data = UserDefaults.standard.data(forKey: "device_presets_v1"),
+              let map = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
+        return map
+    }
+    func persistDevicePresets() {
+        if let data = try? JSONEncoder().encode(devicePresets) {
+            UserDefaults.standard.set(data, forKey: "device_presets_v1")
+        }
+    }
+    /// 设置某屏当前预设；id 为 nil 表示退出预设（基线）。
+    func setDevicePreset(ip: String, id: String?) {
+        guard !ip.isEmpty else { return }
+        if let id {
+            if devicePresets[ip] != id { devicePresets[ip] = id; persistDevicePresets() }
+        } else if devicePresets[ip] != nil {
+            devicePresets.removeValue(forKey: ip); persistDevicePresets()
+        }
+    }
+    /// 在线屏幕：多屏模式为所有已连会话（并始终含当前活跃屏），单屏模式为当前活跃屏。
+    var onlineScreenIPs: [String] {
+        if multiDeviceModeEnabled {
+            var ips = multiDevicePool.connectedIPs
+            if isConnected, !adb.ip.isEmpty, !ips.contains(adb.ip) { ips.insert(adb.ip, at: 0) }
+            return ips
+        }
+        return isConnected && !adb.ip.isEmpty ? [adb.ip] : []
+    }
+    /// 哪些在线屏正处于该预设（id nil = 无预设/基线）。
+    func devicesUsingPreset(_ id: String?) -> [String] {
+        onlineScreenIPs.filter { ip in
+            if multiDeviceModeEnabled {
+                if ip == adb.ip { return (activeDevicePresetMarked == id) }
+                return devicePresets[ip] == id
+            }
+            return ip == adb.ip && activePresetID == id
+        }
+    }
+    /// 活跃屏的预设标记：优先取引擎状态（若其身份就是当前活跃屏），否则退回映射。
+    var activeDevicePresetMarked: String? {
+        if presetConfiguration.activeDeviceIdentity == adb.ip { return presetConfiguration.activePresetID }
+        return devicePresets[adb.ip]
+    }
+    /// 操作完成后把引擎里当前活跃屏的预设状态同步进映射（仅多屏模式；单屏完全走引擎，不碰映射）。
+    func syncActivePresetMark() {
+        guard multiDeviceModeEnabled, !adb.ip.isEmpty else { return }
+        if presetConfiguration.activeDeviceIdentity == adb.ip {
+            setDevicePreset(ip: adb.ip, id: presetConfiguration.activePresetID)
+        }
+    }
+
+    /// 多屏按设备记录的无预设基线快照：IP → 值。首次向非活跃屏应用预设前捕获，
+    /// 供「无预设」按屏还原（活跃屏仍由引擎的 baseline 负责）。
+    @Published var deviceBaselines: [String: [String: String]] = AppState.loadDeviceBaselines()
+    static func loadDeviceBaselines() -> [String: [String: String]] {
+        guard let data = UserDefaults.standard.data(forKey: "device_baselines_v1"),
+              let map = try? JSONDecoder().decode([String: [String: String]].self, from: data) else { return [:] }
+        return map
+    }
+    func persistDeviceBaselines() {
+        if let data = try? JSONEncoder().encode(deviceBaselines) {
+            UserDefaults.standard.set(data, forKey: "device_baselines_v1")
+        }
+    }
+    func setDeviceBaseline(ip: String, values: [String: String]) {
+        guard !ip.isEmpty, !values.isEmpty else { return }
+        deviceBaselines[ip] = values
+        persistDeviceBaselines()
+    }
+
+    // MARK: - 多屏「同步调节」子项配置
+    /// 可纳入多屏同步调节的画面子项。
+    struct SyncItem: Identifiable { let id: String; let label: String }
+    static let syncableItems: [SyncItem] = [
+        SyncItem(id: "picture_mode", label: "画面模式"), SyncItem(id: "backlight", label: "背光"),
+        SyncItem(id: "black_level", label: "黑色级别"), SyncItem(id: "contrast", label: "对比度"),
+        SyncItem(id: "saturation", label: "饱和度"), SyncItem(id: "hue", label: "色调"),
+        SyncItem(id: "sharpness", label: "锐度"), SyncItem(id: "color_temperature", label: "色温"),
+        SyncItem(id: "color_gain", label: "色增益"), SyncItem(id: "local_dimming", label: "精密控光"),
+    ]
+    /// 已勾选纳入同步的子项（持久化）。默认全部纳入。
+    @Published var syncItemsEnabled: Set<String> = AppState.loadSyncItems()
+    static func loadSyncItems() -> Set<String> {
+        if UserDefaults.standard.object(forKey: "sync_items_v1") != nil {
+            return Set(UserDefaults.standard.stringArray(forKey: "sync_items_v1") ?? [])
+        }
+        return Set(syncableItems.map(\.id))
+    }
+    func persistSyncItems() { UserDefaults.standard.set(Array(syncItemsEnabled), forKey: "sync_items_v1") }
+    func setSyncItem(_ id: String, enabled: Bool) {
+        if enabled { syncItemsEnabled.insert(id) } else { syncItemsEnabled.remove(id) }
+        persistSyncItems()
+    }
+    /// 该子项当前是否会随主屏同步下发。
+    func syncItemEnabled(_ id: String) -> Bool { syncItemsEnabled.contains(id) }
+    /// 多屏同步已开启，但该子项未纳入同步 → 仅本机生效，需在调整页提示。
+    func isSyncItemExcluded(_ id: String) -> Bool {
+        multiDeviceModeEnabled && multiDeviceSyncEnabled && !syncItemsEnabled.contains(id)
+    }
+
+    static func loadStringSet(_ key: String) -> Set<String> {
+        Set(UserDefaults.standard.stringArray(forKey: key) ?? [])
+    }
+    func persistSyncTargets() { UserDefaults.standard.set(Array(syncTargetIPs), forKey: "sync_targets_v1") }
+    /// 开启同步/首次配置时，把当前所有其它已连屏纳入同步目标。
+    func seedSyncTargetsIfNeeded() {
+        if syncTargetIPs.isEmpty {
+            syncTargetIPs = Set(multiDevicePool.connectedIPs.filter { $0 != adb.ip })
+            persistSyncTargets()
+        }
+    }
+    func setSyncTarget(_ ip: String, enabled: Bool) {
+        if enabled { syncTargetIPs.insert(ip) } else { syncTargetIPs.remove(ip) }
+        persistSyncTargets()
+    }
+    func isSyncTarget(_ ip: String) -> Bool { syncTargetIPs.contains(ip) }
+    func persistAutoConnect() { UserDefaults.standard.set(Array(autoConnectIPs), forKey: "auto_connect_ips_v1") }
+    func setAutoConnect(_ ip: String, enabled: Bool) {
+        if enabled { autoConnectIPs.insert(ip) } else { autoConnectIPs.remove(ip) }
+        persistAutoConnect()
+    }
 
     @Published var connectionStatus: ConnectionStatus = .disconnected
     @Published var connectionMode: ConnectionMode = ConnectionMode.load()
@@ -746,6 +879,12 @@ final class AppState: ObservableObject {
     func autoConnectOnStartup() {
         guard connectionIntent.allowsStartupAttempt else { return }
         guard !isConnected else { return }
+        // 多屏模式：按「自动连接」勾选的设备启动。未勾选任何设备时退回单屏 saved_ip 逻辑。
+        if multiDeviceModeEnabled, !autoConnectIPs.isEmpty {
+            log("启动多屏自动连接: \(autoConnectIPs.sorted().joined(separator: ", "))")
+            for ip in autoConnectIPs.sorted() { connectMultiDevice(ip: ip) }
+            return
+        }
         let saved = (UserDefaults.standard.string(forKey: "saved_ip") ?? "")
             .trimmingCharacters(in: .whitespaces)
         if saved.isEmpty {
@@ -933,10 +1072,17 @@ final class AppState: ObservableObject {
     }
 
     func scanNet(isAuto: Bool = false) {
+        // 多屏模式：允许在保持当前连接的同时扫描内网（找更多屏加入）；单屏仍需先断开。
+        let resumeConnectedDetail: String? = {
+            if case .connected(let d) = connectionStatus { return d }
+            return nil
+        }()
+        let keepConnected = multiDeviceModeEnabled && resumeConnectedDetail != nil
         switch connectionStatus {
         case .disconnected: break
         case .connecting: log("正在连接显示器，请等待连接完成或先断开"); return
-        case .connected: log("已连接显示器，请先断开后扫描"); return
+        case .connected:
+            if !keepConnected { log("已连接显示器，请先断开后扫描"); return }
         case .scanning: log("正在扫描内网，请等待扫描完成"); return
         }
         if !isAuto {
@@ -955,9 +1101,12 @@ final class AppState: ObservableObject {
                 self.log("本机网段: \(subnets.isEmpty ? "未识别" : subnets.joined(separator: ", "))")
             }
             let candidates = NetworkScan.scan()
+            let activeIP = DispatchQueue.main.sync { self.adb.ip }
             var found: [ScannedDevice] = []
             for ip in candidates {
                 guard DispatchQueue.main.sync(execute: { self.connectionIntent.isCurrent(request) }) else { return }
+                // 保持连接扫描时跳过当前活跃屏，避免把它断开
+                if keepConnected, ip == activeIP { continue }
                 self.log("[扫描] \(ip):5555 开放，正在验证设备型号...")
                 if let device = self.adb.probeScannedDevice(ip: ip) {
                     found.append(device)
@@ -968,13 +1117,18 @@ final class AppState: ObservableObject {
                 guard self.connectionIntent.isCurrent(request) else { return }
                 self.scannedDevices = found.map(\.ip)
                 self.scannedDeviceModels = Dictionary(uniqueKeysWithValues: found.map { ($0.ip, $0.model) })
-                self.connectionStatus = .disconnected
+                // 保持连接的多屏扫描：恢复原连接状态，且不自动切换/重连。
+                if keepConnected, let detail = resumeConnectedDetail {
+                    self.connectionStatus = .connected(detail)
+                } else {
+                    self.connectionStatus = .disconnected
+                }
                 let monitors = found.filter(\.isMonitor)
                 for monitor in monitors {
                     self.recordKnownDevice(ip: monitor.ip, model: monitor.model, serial: monitor.serial)
                 }
                 self.log("扫描完成，发现 \(found.count) 台 ADB 设备，其中 \(monitors.count) 台 MiTV 显示器")
-                if let target = self.connectionIntent.scanConnectionTarget(request: request, devices: found) {
+                if !keepConnected, let target = self.connectionIntent.scanConnectionTarget(request: request, devices: found) {
                     self.selectedDevice = target.ip
                     self.ipInput = target.ip
                     self.log("扫描识别到唯一显示器，自动连接 \(self.deviceDisplayLabel(forIP: target.ip))")
@@ -1467,8 +1621,14 @@ final class AppState: ObservableObject {
                 self.scheduleCoalescedRefresh(delay: 1.2, pages: ["picture"])
             }
         }
-        broadcastToOtherConnectedSessions(description: "模式: \(name)") { client in
-            client.settingsPut("picture_mode", String(target))
+        if syncItemEnabled("picture_mode") {
+            broadcastToOtherConnectedSessions(description: "模式: \(name)",
+                                              invalidatingPages: ["picture", "game"]) { client, session in
+                // 按目标屏自身 SDR/HDR 落槽，不能照搬活跃屏解析出的 target（跨 HDR 会写错槽位）
+                let targetIsHDR = HDRDetector.isHDR(pictureMode: session.currentValues["picture_mode"])
+                let resolved = RegisterMap.resolveTargetPictureMode(value, isHDR: targetIsHDR)
+                client.settingsPut("picture_mode", String(resolved))
+            }
         }
     }
 
@@ -1499,7 +1659,7 @@ final class AppState: ObservableObject {
     /// 通用滑条：写 JNI + settings，然后 refresh_pq。
     /// `jniRampFrom` 非空时改用显示器端渐变（见 `jniRamp`）——亮度键走这条，避免大步长过冲。
     func setPictureSlider(title: String, value: Int, jniKey: String?, settingsKeys: [String],
-                          jniRampFrom: Int? = nil, completion: (() -> Void)? = nil) {
+                          syncItem: String? = nil, jniRampFrom: Int? = nil, completion: (() -> Void)? = nil) {
         guard !isPresetBusy, !presetConfiguration.applicationIncomplete else { completion?(); return }
         guard isConnected else { log("未连接"); completion?(); return }
         // 背光：同步本地预览。媒体键下次拿它当基准，不会被刷新回读到的 JNI 值带偏
@@ -1515,6 +1675,9 @@ final class AppState: ObservableObject {
             mediaBrightnessPreview = value
             mediaBrightnessHardware = value
         }
+        // 与 setMode/setLocalDimming 一致：写入即更新本地缓存，否则滑条绑定的
+        // externalValue 仍是旧值，切走再切回会恢复旧快照，表现为"数值锁住不动"。
+        for key in settingsKeys { currentValues[key] = String(value) }
         log("\(title): \(value)")
         runPictureChange(completion: completion) {
             if let jniKey, let jniRampFrom {
@@ -1540,13 +1703,16 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        broadcastToOtherConnectedSessions(description: "\(title): \(value)") { client in
-            try? client.batchWrites {
-                if let jniKey {
-                    client.jniSet(key: jniKey, value: String(value))
-                    client.refreshPq()
+        if syncItem.map({ syncItemEnabled($0) }) ?? true {
+            broadcastToOtherConnectedSessions(description: "\(title): \(value)",
+                                              invalidatingPages: ["picture"]) { client, _ in
+                try? client.batchWrites {
+                    if let jniKey {
+                        client.jniSet(key: jniKey, value: String(value))
+                        client.refreshPq()
+                    }
+                    client.settingsPutBatch(settingsKeys.map { ($0, String(value)) })
                 }
-                client.settingsPutBatch(settingsKeys.map { ($0, String(value)) })
             }
         }
     }
@@ -1563,6 +1729,16 @@ final class AppState: ObservableObject {
                 self.adb.jniSet(key: "g_video__clr_temp", value: String(jv))
                 self.adb.settingsPut("picture_color_temperature", String(jv))
                 self.adb.refreshPq()
+            }
+        }
+        if syncItemEnabled("color_temperature") {
+            broadcastToOtherConnectedSessions(description: "色温: \(names[sv] ?? "\(sv)")",
+                                              invalidatingPages: ["picture"]) { client, _ in
+                try? client.batchWrites {
+                    client.jniSet(key: "g_video__clr_temp", value: String(jv))
+                    client.settingsPut("picture_color_temperature", String(jv))
+                    client.refreshPq()
+                }
             }
         }
     }
@@ -1596,6 +1772,21 @@ final class AppState: ObservableObject {
                 self.adb.refreshPq()
             }
         }
+        if syncItemEnabled("color_gain") {
+            let customMtk = String(RegisterMap.colorTempToMtk[3] ?? 0)
+            broadcastToOtherConnectedSessions(description: "\(title): \(value)",
+                                              invalidatingPages: ["picture"]) { client, _ in
+                try? client.batchWrites {
+                    client.jniSet(key: "g_video__clr_temp", value: customMtk)
+                    client.settingsPut("picture_color_temperature", customMtk)
+                    client.setColorGains(red: String(red), green: String(green), blue: String(blue))
+                    client.settingsPut("picture_red_gain", String(red))
+                    client.settingsPut("picture_green_gain", String(green))
+                    client.settingsPut("picture_blue_gain", String(blue))
+                    client.refreshPq()
+                }
+            }
+        }
     }
 
     func setLocalDimming(_ value: Int) {
@@ -1616,12 +1807,15 @@ final class AppState: ObservableObject {
                 self.adb.refreshPq()
             }
         }
-        broadcastToOtherConnectedSessions(description: "精密控光: \(value)") { client in
-            try? client.batchWrites {
-                client.jniSet(key: "g_video__vid_local_dimming", value: String(value))
-                client.settingsPut("picture_local_dimming", String(value))
-                client.settingsPut("tv_picture_video_local_dimming", String(value))
-                client.refreshPq()
+        if syncItemEnabled("local_dimming") {
+            broadcastToOtherConnectedSessions(description: "精密控光: \(value)",
+                                              invalidatingPages: ["picture"]) { client, _ in
+                try? client.batchWrites {
+                    client.jniSet(key: "g_video__vid_local_dimming", value: String(value))
+                    client.settingsPut("picture_local_dimming", String(value))
+                    client.settingsPut("tv_picture_video_local_dimming", String(value))
+                    client.refreshPq()
+                }
             }
         }
     }
@@ -3494,7 +3688,7 @@ final class AppState: ObservableObject {
         mediaBrightnessCommitInFlight = true
         setPictureSlider(title: "背光", value: value, jniKey: "g_disp__disp_back_light",
                          settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
-                         jniRampFrom: from) { [weak self] in
+                         syncItem: "backlight", jniRampFrom: from) { [weak self] in
             guard let self else { return }
             self.mediaBrightnessCommitInFlight = false
             // 如果切换到 Daemon 模式时还有旧提交在跑，等它结束后立即接上快速路径。
@@ -3928,33 +4122,34 @@ final class AppState: ObservableObject {
         case "backlight":
             stage("picture_backlight", "背光", range: 1...100, fallback: 50, alignToStep: true) { [weak self] v in
                 self?.setPictureSlider(title: "背光", value: v, jniKey: "g_disp__disp_back_light",
-                                       settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"])
+                                       settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
+                                       syncItem: "backlight")
             }
         case "black_level":
             stage("picture_brightness", "黑色级别", range: 0...100, fallback: 50) { [weak self] v in
                 self?.setPictureSlider(title: "黑色级别", value: v, jniKey: nil,
-                                       settingsKeys: ["picture_brightness"])
+                                       settingsKeys: ["picture_brightness"], syncItem: "black_level")
             }
         // 黑色级别/对比度/饱和度/色调/锐度 在原版里都只写 settings，没有 JNI 键
         case "contrast":
             stage("picture_contrast", "对比度", range: 0...100, fallback: 50) { [weak self] v in
                 self?.setPictureSlider(title: "对比度", value: v, jniKey: nil,
-                                       settingsKeys: ["picture_contrast"])
+                                       settingsKeys: ["picture_contrast"], syncItem: "contrast")
             }
         case "saturation":
             stage("picture_saturation", "饱和度", range: 0...100, fallback: 50) { [weak self] v in
                 self?.setPictureSlider(title: "饱和度", value: v, jniKey: nil,
-                                       settingsKeys: ["picture_saturation"])
+                                       settingsKeys: ["picture_saturation"], syncItem: "saturation")
             }
         case "hue":
             stage("picture_hue", "色调", range: 0...100, fallback: 50) { [weak self] v in
                 self?.setPictureSlider(title: "色调", value: v, jniKey: nil,
-                                       settingsKeys: ["picture_hue"])
+                                       settingsKeys: ["picture_hue"], syncItem: "hue")
             }
         case "sharpness":
             stage("picture_sharpness", "锐度", range: 0...100, fallback: 50) { [weak self] v in
                 self?.setPictureSlider(title: "锐度", value: v, jniKey: nil,
-                                       settingsKeys: ["picture_sharpness"])
+                                       settingsKeys: ["picture_sharpness"], syncItem: "sharpness")
             }
         case "red_gain":
             stage("picture_red_gain", "红色增益", range: 524...1524, fallback: 1024) { [weak self] v in

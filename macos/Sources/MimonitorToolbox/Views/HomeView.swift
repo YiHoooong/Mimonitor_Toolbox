@@ -7,6 +7,8 @@ struct HomeView: View {
     @State private var showModeHelp = false
     @State private var showAliasPopover = false
     @State private var aliasDraft = ""
+    @State private var showSyncSettings = false
+    @State private var showAutoConnect = false
 
     private var editableDevice: KnownDevice? {
         let targetIP = state.selectedDevice.isEmpty
@@ -153,6 +155,9 @@ struct HomeView: View {
                                 .disabled(state.devicePickerIPs.isEmpty)
                             Toggle("同步调节全部已连显示器", isOn: $state.multiDeviceSyncEnabled)
                                 .toggleStyle(.checkbox)
+                            Button("同步调节设置…") { showSyncSettings = true }
+                                .disabled(!state.multiDeviceSyncEnabled)
+                            Button("自动连接…") { showAutoConnect = true }
                             Spacer()
                         }
 
@@ -245,6 +250,8 @@ struct HomeView: View {
             }
             .padding(30)
         }
+        .sheet(isPresented: $showSyncSettings) { SyncSettingsSheet() }
+        .sheet(isPresented: $showAutoConnect) { AutoConnectSheet() }
     }
 
     private func exportLog() {
@@ -257,5 +264,87 @@ struct HomeView: View {
         if panel.runModal() == .OK, let url = panel.url {
             state.exportLog(to: url)
         }
+    }
+}
+
+/// 多屏「同步调节」设置：开启开关、目标屏多选、以及可同步子项。
+struct SyncSettingsSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("同步调节设置").font(.title2)
+            Toggle("开启同步调节", isOn: $state.multiDeviceSyncEnabled)
+                .toggleStyle(.checkbox)
+
+            Text("同步目标屏（主屏改动下发到勾选的屏）").font(.callout).foregroundColor(.secondary)
+            let others = state.connectedSessionIPs.filter { $0 != state.adb.ip }
+            if others.isEmpty {
+                Text("当前仅一台在线，连接更多显示器后可选为目标。")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(others, id: \.self) { ip in
+                        Toggle(state.deviceDisplayLabel(forIP: ip), isOn: Binding(
+                            get: { state.isSyncTarget(ip) },
+                            set: { state.setSyncTarget(ip, enabled: $0) }))
+                        .toggleStyle(.checkbox)
+                    }
+                }
+            }
+
+            Divider()
+            Text("同步子项（勾选才会随主屏下发；未勾选仅本机生效，调整页有红色提示）")
+                .font(.callout).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            VStack(alignment: .leading, spacing: 8) {
+                ForEach(AppState.syncableItems) { item in
+                    Toggle(item.label, isOn: Binding(
+                        get: { state.syncItemEnabled(item.id) },
+                        set: { state.setSyncItem(item.id, enabled: $0) }))
+                    .toggleStyle(.checkbox)
+                }
+            }
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24).frame(width: 400)
+    }
+}
+
+/// 多屏开机自动连接设备选择（不影响单屏 saved_ip 行为）。
+struct AutoConnectSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("自动连接设备").font(.title2)
+            Text("勾选的设备在多屏模式下启动时自动连接；未勾选的不自动连接。仅影响多屏模式，不改变单屏上次设备行为。")
+                .font(.callout).foregroundColor(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            let ips = state.devicePickerIPs
+            if ips.isEmpty {
+                Text("暂无已知显示器，请先扫描或手动连接后再设置。")
+                    .font(.caption).foregroundColor(.secondary)
+            } else {
+                VStack(alignment: .leading, spacing: 6) {
+                    ForEach(ips, id: \.self) { ip in
+                        Toggle(state.deviceDisplayLabel(forIP: ip), isOn: Binding(
+                            get: { state.autoConnectIPs.contains(ip) },
+                            set: { state.setAutoConnect(ip, enabled: $0) }))
+                        .toggleStyle(.checkbox)
+                    }
+                }
+            }
+            HStack {
+                Spacer()
+                Button("完成") { dismiss() }.keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(24).frame(width: 400)
     }
 }

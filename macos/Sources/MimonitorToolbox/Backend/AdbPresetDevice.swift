@@ -7,7 +7,10 @@ final class AdbPresetDevice: PresetDevice {
     private let target: String
     private let adb: AdbClient
     init(adb: AdbClient, identity: String) {
-        self.adb = adb; self.identity = identity; self.target = "\(identity):5555"
+        self.adb = adb; self.identity = identity
+        // identity 可能是纯 IP（单屏）或 ip:port（多屏，如 192.168.5.144:5556）。
+        // 直接用 serial(for:) 规范化，避免拼成 "ip:port:5555" 这种非法 serial。
+        self.target = AdbClient.serial(for: identity)
     }
 
     private static let captureSettingKeys: [String] = Array(Set(
