@@ -266,6 +266,8 @@ extension AppState {
         let wasActive = (adb.ip == ip)
         let client = sessionClients.removeValue(forKey: ip) ?? (wasActive ? adb : nil)
         let nextIP = multiDevicePool.remove(ip: ip)
+        // 断开的屏不再是同步目标，避免残留导致"离线仍勾选"
+        if syncTargetIPs.remove(ip) != nil { persistSyncTargets() }
 
         if let client {
             client.resetDaemonState(removeForward: false)

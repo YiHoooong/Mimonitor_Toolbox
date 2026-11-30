@@ -199,6 +199,10 @@ struct HomeView: View {
                                             Button("连接") { state.connectMultiDevice(ip: ip) }
                                                 .controlSize(.small)
                                         }
+                                        Button(role: .destructive) { state.deleteSavedDevice(ip: ip) } label: {
+                                            Text("删除")
+                                        }
+                                        .controlSize(.small)
                                     }
                                     .padding(.vertical, 4)
                                 }

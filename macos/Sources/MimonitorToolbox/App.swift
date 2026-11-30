@@ -169,7 +169,6 @@ private struct MenuBarPanel: View {
     @EnvironmentObject var state: AppState
     @Environment(\.openWindow) private var openWindow
     @State private var contentHeight: CGFloat = 64
-    @State private var showSyncSettings = false
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
@@ -210,31 +209,45 @@ private struct MenuBarPanel: View {
                 }
             }
             .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.top, 8)
 
-            if state.multiDeviceModeEnabled && state.connectedSessionIPs.count >= 2 {
-                VStack(alignment: .leading, spacing: 4) {
-                    HStack(spacing: 8) {
-                        Toggle("同步调节", isOn: $state.multiDeviceSyncEnabled)
-                            .toggleStyle(.checkbox)
-                            .font(.caption)
-                        Button("同步设置…") { showSyncSettings = true }
-                            .font(.caption)
-                        Spacer()
-                    }
-                    if state.multiDeviceSyncEnabled {
-                        // 同步目标屏多选：勾选的屏才接收主屏同步
-                        ForEach(state.connectedSessionIPs.filter { $0 != state.adb.ip }, id: \.self) { ip in
-                            Toggle(state.deviceDisplayLabel(forIP: ip), isOn: Binding(
-                                get: { state.isSyncTarget(ip) },
-                                set: { state.setSyncTarget(ip, enabled: $0) }))
-                            .toggleStyle(.checkbox)
-                            .font(.caption2)
+            if state.multiDeviceModeEnabled {
+                HStack(spacing: 8) {
+                    Toggle("同步调节显示器", isOn: $state.multiDeviceSyncEnabled)
+                        .toggleStyle(.checkbox)
+                        .font(.callout)
+                    Spacer(minLength: 4)
+                    Menu {
+                        ForEach(state.syncDeviceOptions, id: \.self) { ip in
+                            if state.connectedSessionIPs.contains(ip) {
+                                Toggle(isOn: Binding(
+                                    get: { state.isSyncTarget(ip) },
+                                    set: { state.setSyncTarget(ip, enabled: $0) })) {
+                                    Text(state.syncDeviceLabel(ip))
+                                }
+                            } else {
+                                // 离线：点击即尝试连接；连上后（同步开启时）自动纳入同步
+                                Button {
+                                    state.connectMultiDevice(ip: ip)
+                                } label: {
+                                    Text(state.syncDeviceLabel(ip))
+                                }
+                            }
                         }
+                    } label: {
+                        HStack(spacing: 3) {
+                            Image(systemName: "rectangle.on.rectangle")
+                            Text("设备")
+                        }
+                        .font(.callout)
                     }
+                    .menuStyle(.borderlessButton)
+                    .fixedSize()
+                    .help("选择同步目标屏（多选，离线设备连上后自动纳入）")
                 }
                 .padding(.horizontal, 14)
-                .padding(.bottom, 6)
+                .padding(.top, 6)
+                .padding(.bottom, 8)
             }
 
             Divider()
@@ -299,7 +312,6 @@ private struct MenuBarPanel: View {
         }
         .frame(width: 320)
         .fixedSize(horizontal: false, vertical: true)
-        .sheet(isPresented: $showSyncSettings) { SyncSettingsSheet() }
     }
 }
 

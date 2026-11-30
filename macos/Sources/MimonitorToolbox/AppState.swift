@@ -226,6 +226,12 @@ final class AppState: ObservableObject {
         persistSyncTargets()
     }
     func isSyncTarget(_ ip: String) -> Bool { syncTargetIPs.contains(ip) }
+    /// 菜单栏「设备」多选的可选项：全部已知/扫描到的设备（排除当前主控屏）。
+    var syncDeviceOptions: [String] { devicePickerIPs.filter { $0 != adb.ip } }
+    /// 「设备」菜单项文案：已连显示名称，离线显示「IP（未连接）」。
+    func syncDeviceLabel(_ ip: String) -> String {
+        connectedSessionIPs.contains(ip) ? deviceDisplayLabel(forIP: ip) : "\(ip)（未连接）"
+    }
     func persistAutoConnect() { UserDefaults.standard.set(Array(autoConnectIPs), forKey: "auto_connect_ips_v1") }
     func setAutoConnect(_ ip: String, enabled: Bool) {
         if enabled { autoConnectIPs.insert(ip) } else { autoConnectIPs.remove(ip) }
@@ -1248,6 +1254,26 @@ final class AppState: ObservableObject {
     func switchToKnownDevice(_ device: KnownDevice) {
         guard !device.ip.isEmpty else { return }
         selectScannedDevice(device.ip)
+    }
+
+    /// 删除已保存/已扫描设备：先断开（若在线），再清掉已知列表、扫描列表、同步目标与自动连接集合里的残留。
+    func deleteSavedDevice(ip rawIP: String) {
+        let ip = rawIP.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !ip.isEmpty else { return }
+        if multiDeviceModeEnabled {
+            if multiDevicePool.sessions[ip] != nil { disconnectMultiDevice(ip: ip) }
+        } else if adb.ip == ip {
+            disconnectAdb()
+        }
+        if let device = knownDevices.first(where: { $0.ip == ip }) {
+            removeKnownDevice(id: device.id)
+        }
+        if scannedDevices.contains(ip) { scannedDevices.removeAll { $0 == ip } }
+        if syncTargetIPs.remove(ip) != nil { persistSyncTargets() }
+        if autoConnectIPs.remove(ip) != nil { persistAutoConnect() }
+        if selectedDevice == ip { selectedDevice = "" }
+        if ipInput == ip { ipInput = "" }
+        log("已删除设备 \(deviceDisplayLabel(forIP: ip))")
     }
 
     // MARK: - 改动后的合并刷新
