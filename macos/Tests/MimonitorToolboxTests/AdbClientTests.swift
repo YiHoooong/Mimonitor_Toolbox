@@ -72,6 +72,62 @@ final class AdbClientTests: XCTestCase {
         try test(client)
     }
 
+    /// 与 `fake` 类似，但把每次 adb 调用的首参（命令名）记进日志，便于断言是否重启了 server。
+    private func fakeAdbLogging(_ script: String, test: (AdbClient, URL) throws -> Void) throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("adb-log-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let log = directory.appendingPathComponent("calls.log")
+        let executable = directory.appendingPathComponent("adb")
+        let full = "#!/bin/sh\necho \"$1\" >> \"\(log.path)\"\n" + script
+        try full.write(to: executable, atomically: true, encoding: .utf8)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
+        let client = AdbClient(adbPath: executable.path)
+        client.ip = "192.168.1.20"
+        try test(client, log)
+    }
+
+    /// 问题 3：共享 server 上还有别的设备在线时，本机连接失败绝不能重启 server（会踢掉其余设备）。
+    func testEnsureConnectedKeepsSharedServerWhenOtherDeviceOnline() throws {
+        try fakeAdbLogging("""
+        case "$1" in
+          -s) case "$3" in
+                get-state) echo unauthorized ;;
+                shell) exit 1 ;;
+              esac ;;
+          connect) exit 1 ;;
+          devices) printf 'List of devices attached\\n192.168.1.99:5555\\tdevice\\n' ;;
+          *) exit 0 ;;
+        esac
+        """) { client, log in
+            let result = client.ensureConnected()
+            XCTAssertFalse(result.ok)
+            let calls = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            XCTAssertTrue(calls.contains("devices"), "应先查询共享 server 上的其他设备")
+            XCTAssertFalse(calls.contains("kill-server"), "有其他设备在线时不应重启共享 server")
+        }
+    }
+
+    /// 单屏恢复行为保留：没有其他设备在线时，连接失败仍允许重启 server 自救。
+    func testEnsureConnectedRestartsServerWhenNoOtherDeviceOnline() throws {
+        try fakeAdbLogging("""
+        case "$1" in
+          -s) case "$3" in
+                get-state) echo unauthorized ;;
+                shell) exit 1 ;;
+              esac ;;
+          connect) exit 1 ;;
+          devices) printf 'List of devices attached\\n' ;;
+          *) exit 0 ;;
+        esac
+        """) { client, log in
+            let result = client.ensureConnected()
+            XCTAssertFalse(result.ok)
+            let calls = (try? String(contentsOf: log, encoding: .utf8)) ?? ""
+            XCTAssertTrue(calls.contains("kill-server"), "无其他设备在线时应保留重启 server 的自救路径")
+        }
+    }
+
     func testCheckedShellRejectsNonzeroExitAndBinderExceptions() throws {
         try fake("echo 'device offline'; exit 1\n") { client in
             XCTAssertThrowsError(try client.checkedShell("settings list global", target: "192.168.1.20:5555"))

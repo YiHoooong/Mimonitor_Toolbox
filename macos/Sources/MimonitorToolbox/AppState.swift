@@ -254,11 +254,7 @@ final class AppState: ObservableObject {
     init() {
         AudioOutputMonitor.startObservingDefaultOutput()
         adb.connectionMode = connectionMode
-        adb.setDaemonEventCallback { [weak self] ip, key, value in
-            DispatchQueue.main.async {
-                self?.handleDaemonWatchEvent(ip: ip, key: key, value: value)
-            }
-        }
+        attachDaemonEventCallback(to: adb)
         if !ipInput.isEmpty, KnownDeviceStore.device(in: knownDevices, matchingIP: ipInput) != nil {
             selectedDevice = ipInput
         }
@@ -445,6 +441,16 @@ final class AppState: ObservableObject {
                   self.adb.ip == targetIp,
                   self.connectionMode == .daemon else { return }
             self.log(ready ? "混合加速 Daemon 就绪（\(reason)）" : "混合加速 Daemon 暂未就绪，已保留标准 ADB 回退")
+        }
+    }
+
+    /// 每个会话 client 都要注册：多屏模式下新建的 AdbClient 否则收不到实时推送。
+    /// 事件按 ip 过滤（见 handleDaemonWatchEvent），非活跃设备的事件会被忽略。
+    func attachDaemonEventCallback(to client: AdbClient) {
+        client.setDaemonEventCallback { [weak self] ip, key, value in
+            DispatchQueue.main.async {
+                self?.handleDaemonWatchEvent(ip: ip, key: key, value: value)
+            }
         }
     }
 

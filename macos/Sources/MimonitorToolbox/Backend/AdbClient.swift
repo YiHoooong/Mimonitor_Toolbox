@@ -637,6 +637,20 @@ final class AdbClient {
         Date().timeIntervalSince(lastServerRestart) >= cooldown
     }
 
+    /// 共享 adb server 上是否还有「别的」设备在线。
+    /// 多屏模式下所有 client 共用一个 server：只要还有别的设备处于 device 状态，
+    /// 就说明 server 本身是好的，本机连不上只是该设备不可达。此时重启 server
+    /// 只会把其余在线设备一起踢掉（非活跃设备还会变僵尸），绝不能做。
+    private func otherDevicesOnline() -> Bool {
+        let output = run(["devices"], timeout: 5, useChannelLock: false).output
+        for line in output.split(separator: "\n").dropFirst() {
+            let cols = line.split(separator: "\t")
+            guard cols.count >= 2 else { continue }
+            if String(cols[0]) != serial && String(cols[1]) == "device" { return true }
+        }
+        return false
+    }
+
     func ensureConnected() -> (ok: Bool, state: String) {
         return transaction {
             guard !ip.isEmpty else { return (false, "unknown") }
@@ -648,7 +662,7 @@ final class AdbClient {
             state = waitForDevice(timeout: 6)
             if state == "device" && transportWorks() { return (true, state) }
 
-            if serverRestartAllowed() {
+            if serverRestartAllowed() && !otherDevicesOnline() {
                 restartServer()
                 _ = run(["connect", serial], timeout: 10)
                 state = waitForDevice(timeout: 10)

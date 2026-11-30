@@ -123,6 +123,7 @@ extension AppState {
         }
         client.ip = ip
         client.connectionMode = connectionMode
+        attachDaemonEventCallback(to: client)
         sessionClients[ip] = client
 
         var session = multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
@@ -268,12 +269,17 @@ extension AppState {
         log("[多屏] 已断开 \(deviceDisplayLabel(forIP: ip))")
 
         if wasActive {
+            // 先清掉已断开设备的身份，否则 activate 第一步的快照保存
+            // 会把它以「已连接」状态重新写回会话池
+            adb.ip = ""
+            connectionStatus = .disconnected
             if let nextIP, !nextIP.isEmpty {
                 // 切到另一台仍在线的显示器
                 activateMultiDeviceSession(ip: nextIP)
             } else {
                 // 没有任何在线设备了，回到未连接状态
                 self.adb = AdbClient(connectionMode: connectionMode)
+                attachDaemonEventCallback(to: self.adb)
                 self.connectionStatus = .disconnected
                 self.currentValues = [:]
                 self.loadedPages = []
