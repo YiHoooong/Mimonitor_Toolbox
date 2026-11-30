@@ -70,6 +70,7 @@ from .windows import (
     WM_HOTKEY,
     WM_QUERYENDSESSION,
     WM_SETTINGCHANGE,
+    autostart_needs_repair,
     dispatch_power_broadcast,
     get_autostart_path,
     get_executable_path,
@@ -195,6 +196,7 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         # Setup layout and components
         self.osd = OsdHud(self)
         self.setup_ui()
+        self._sync_autostart()
         self.setup_tray()
         self.initialize_display_features()
         for warning in drain_startup_warnings():
@@ -898,6 +900,16 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
 
     def _get_exe_path(self):
         return get_executable_path()
+
+    def _sync_autostart(self):
+        """设置里已开启自启动、但启动脚本失效时，按当前 exe 静默重写。"""
+        if sys.platform != "win32":
+            return
+        if not load_settings().get("autostart", False):
+            return
+        if not autostart_needs_repair():
+            return
+        install_autostart(self._get_exe_path())
 
     def _install_autostart(self):
         ok = bool(install_autostart(self._get_exe_path()))

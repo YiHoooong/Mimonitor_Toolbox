@@ -438,13 +438,73 @@ class HdrTargetDetectionTests(unittest.TestCase):
                 self.assertIn(r"C:\中文路径\main.py", content)
                 self.assertIn("--minimized", content)
 
-    def test_get_executable_path_handles_nuitka_compiled(self):
+    def test_get_executable_path_uses_nuitka_process_exe_not_fake_python(self):
+        import tempfile
         from mimonitor_toolbox import windows
 
-        with mock.patch.object(windows.sys, "frozen", False, create=True), \
-                mock.patch.object(windows.sys, "__compiled__", True, create=True), \
-                mock.patch.object(windows.sys, "executable", r"C:\App\RedmiToolbox.exe"):
-            self.assertEqual(windows.get_executable_path(), r"C:\App\RedmiToolbox.exe")
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exe = os.path.join(tmpdir, "MonitorToolbox.exe")
+            with open(exe, "wb") as stream:
+                stream.write(b"MZ")
+            fake_python = os.path.join(tmpdir, "python.exe")
+            compiled = SimpleNamespace(original_argv0=None, process_exe=exe)
+            with mock.patch.dict(windows.__dict__, {"__compiled__": compiled}), \
+                    mock.patch.object(windows.sys, "argv", [fake_python]), \
+                    mock.patch.object(windows.sys, "executable", fake_python):
+                self.assertEqual(windows.get_executable_path(), os.path.abspath(exe))
+
+    def test_get_executable_path_uses_onefile_argv0_not_temp_payload(self):
+        import tempfile
+        from mimonitor_toolbox import windows
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            outer_exe = os.path.join(tmpdir, "MonitorToolbox.exe")
+            payload_exe = os.path.join(tmpdir, "onefile_123", "MonitorToolbox.exe")
+            os.makedirs(os.path.dirname(payload_exe))
+            for path in (outer_exe, payload_exe):
+                with open(path, "wb") as stream:
+                    stream.write(b"MZ")
+            compiled = SimpleNamespace(original_argv0=outer_exe, process_exe=payload_exe)
+            with mock.patch.dict(windows.__dict__, {"__compiled__": compiled}), \
+                    mock.patch.object(windows.sys, "argv", [outer_exe]):
+                self.assertEqual(windows.get_executable_path(), os.path.abspath(outer_exe))
+
+    def test_get_executable_path_falls_back_to_argv0_without_nuitka_details(self):
+        import tempfile
+        from mimonitor_toolbox import windows
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            exe = os.path.join(tmpdir, "MonitorToolbox.exe")
+            compiled = SimpleNamespace()
+            with mock.patch.dict(windows.__dict__, {"__compiled__": compiled}), \
+                    mock.patch.object(windows.sys, "argv", [exe]), \
+                    mock.patch.object(windows.sys, "executable", os.path.join(tmpdir, "python.exe")):
+                self.assertEqual(windows.get_executable_path(), os.path.abspath(exe))
+
+    def test_autostart_needs_repair_detects_missing_target_and_missing_script(self):
+        import tempfile
+        from mimonitor_toolbox import windows
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            env = {k: v for k, v in os.environ.items() if k != "APPDATA"}
+            with mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch("os.path.expanduser", return_value=tmpdir):
+                path = windows.get_autostart_path()
+                self.assertTrue(windows.autostart_needs_repair())
+                os.makedirs(os.path.dirname(path), exist_ok=True)
+                exe = os.path.join(tmpdir, "MonitorToolbox.exe")
+                with open(exe, "wb") as stream:
+                    stream.write(b"MZ")
+                with open(path, "w", encoding="utf-8", newline="") as stream:
+                    stream.write(f'@echo off\r\nstart /min "" "{exe}" --minimized\r\n')
+                self.assertFalse(windows.autostart_needs_repair())
+                with open(path, "w", encoding="utf-8", newline="") as stream:
+                    stream.write(
+                        '@echo off\r\nstart /min "" "C:\\Program Files\\MonitorToolbox\\python.exe" --minimized\r\n'
+                    )
+                self.assertTrue(windows.autostart_needs_repair())
+                self.assertTrue(windows.install_autostart(executable=exe))
+                self.assertFalse(windows.autostart_needs_repair())
 
 
 if __name__ == "__main__":

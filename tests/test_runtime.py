@@ -1734,6 +1734,23 @@ class ColdStartTests(unittest.TestCase):
         update_mock.assert_not_called()
         self.assertFalse(chk.isChecked())
 
+    def test_sync_autostart_repairs_only_when_enabled_and_broken(self):
+        from mimonitor_toolbox import main_window
+
+        host = SimpleNamespace(_get_exe_path=lambda: r"C:\App\MonitorToolbox.exe")
+        with mock.patch.object(main_window.sys, "platform", "win32"), \
+                mock.patch.object(main_window, "load_settings", return_value={"autostart": False}), \
+                mock.patch.object(main_window, "autostart_needs_repair", return_value=True), \
+                mock.patch.object(main_window, "install_autostart") as install_mock:
+            main_window.App._sync_autostart(host)
+            install_mock.assert_not_called()
+            main_window.load_settings.return_value = {"autostart": True}
+            main_window.App._sync_autostart(host)
+            install_mock.assert_called_once_with(r"C:\App\MonitorToolbox.exe")
+            main_window.autostart_needs_repair.return_value = False
+            main_window.App._sync_autostart(host)
+            install_mock.assert_called_once()
+
     def test_on_status_disconnect_resets_state_and_hdr_last_state(self):
         from PyQt6.QtWidgets import QCheckBox, QLabel, QPushButton
         from mimonitor_toolbox import main_window

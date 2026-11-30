@@ -467,8 +467,63 @@ def get_autostart_path():
     return os.path.join(startup, "RedmiToolbox.bat")
 
 
+def autostart_needs_repair(path=None):
+    """启动脚本缺失，或脚本里的启动目标已被删除时返回 True。
+
+    旧版在 Nuitka standalone 下把 ``sys.executable`` 当成程序路径写进启动脚本，
+    而它实际指向不存在的 ``<安装目录>\\python.exe``，登录时必然弹“找不到文件”。
+    目标缺失即可按当前真实路径无感重写。
+    """
+    path = path or get_autostart_path()
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace", newline="") as stream:
+            lines = stream.readlines()
+    except OSError:
+        return True
+    for line in lines:
+        if not line.strip().lower().startswith("start "):
+            continue
+        parts = line.split('"')
+        targets = [parts[i] for i in range(1, len(parts) - 1, 2) if parts[i].strip()]
+        if targets:
+            return not os.path.isfile(targets[0])
+        return False
+    return True
+
+
+def _nuitka_executable_path():
+    compiled = globals().get("__compiled__")
+    if compiled is None:
+        compiled = getattr(sys, "__compiled__", None)
+    if compiled is None:
+        return None
+    candidates = []
+    # Nuitka 会把 argv[0] 改成真实 exe 的绝对路径（onefile 指向外层 exe），
+    # 而 standalone 的 sys.executable 是构建解释器名拼出的假路径，不能用。
+    if sys.argv and sys.argv[0]:
+        candidates.append(sys.argv[0])
+    # onefile 的 process_exe 位于 %TEMP% 解包目录、退出即失效，original_argv0 才是
+    # 外层 exe。process_exe 是 Nuitka 4.4+ 才有的字段，本项目构建用的 4.2 没有。
+    candidates.append(getattr(compiled, "original_argv0", None))
+    candidates.append(getattr(compiled, "process_exe", None))
+    for candidate in candidates:
+        if candidate and os.path.isfile(candidate):
+            return os.path.abspath(candidate)
+    return None
+
+
 def get_executable_path():
-    if getattr(sys, "frozen", False) or "__compiled__" in globals() or getattr(sys, "__compiled__", False):
+    if "__compiled__" in globals() or getattr(sys, "__compiled__", None):
+        nuitka_exe = _nuitka_executable_path()
+        if nuitka_exe:
+            return nuitka_exe
+        # 取不到 __compiled__ 信息时退回 argv[0]，不要返回 Nuitka 伪造的 python.exe。
+        if sys.argv and sys.argv[0]:
+            argv0 = os.path.abspath(sys.argv[0])
+            if not argv0.lower().endswith((".py", ".pyw")):
+                return argv0
+        return sys.executable
+    if getattr(sys, "frozen", False):
         return sys.executable
     return os.path.abspath(sys.argv[0])
 
@@ -492,7 +547,7 @@ def install_autostart(executable=None):
     launch_cmd = _autostart_launch_command(executable)
     try:
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as stream:
+        with open(path, "w", encoding="utf-8", newline="") as stream:
             stream.write(f"@echo off\r\nchcp 65001 >nul\r\n{launch_cmd}\r\n")
         return True
     except OSError:
