@@ -211,6 +211,17 @@ private struct MenuBarPanel: View {
             .padding(.horizontal, 14)
             .padding(.vertical, 8)
 
+            if state.multiDeviceModeEnabled && state.connectedSessionIPs.count >= 2 {
+                HStack(spacing: 6) {
+                    Toggle("同步调节全部 \(state.connectedSessionIPs.count) 台显示器", isOn: $state.multiDeviceSyncEnabled)
+                        .toggleStyle(.checkbox)
+                        .font(.caption)
+                    Spacer()
+                }
+                .padding(.horizontal, 14)
+                .padding(.bottom, 6)
+            }
+
             Divider()
 
             if state.menuBarItems.isEmpty && state.presetConfiguration.menuBarPresets.isEmpty {

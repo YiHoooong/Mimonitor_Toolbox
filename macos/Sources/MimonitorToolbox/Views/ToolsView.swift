@@ -115,6 +115,21 @@ struct ToolsView: View {
 
                     Toggle("调节显示器音量时显示音量条", isOn: $state.showVolumeOSD)
                         .toggleStyle(.checkbox)
+
+                    Divider()
+
+                    Toggle("多显示器同时连接模式（实验性）", isOn: Binding(
+                        get: { state.multiDeviceModeEnabled },
+                        set: { state.setMultiDeviceModeEnabled($0) }
+                    ))
+                    Text("开启后可同时保持多台显示器在线、快速切换控制目标，并支持同步调节；单屏用户保持关闭即可。")
+                        .font(.caption)
+                        .foregroundColor(.secondary)
+                    if state.multiDeviceModeEnabled {
+                        Toggle("同步调节全部已连显示器（画面模式 / 滑块 / 精密控光）", isOn: $state.multiDeviceSyncEnabled)
+                            .toggleStyle(.checkbox)
+                            .padding(.leading, 18)
+                    }
                 }
 
                 // 4K UI

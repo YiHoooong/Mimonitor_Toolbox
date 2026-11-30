@@ -66,7 +66,15 @@ fileprivate struct GuardianStatus {
 /// 应用状态：连接状态、当前读取值、日志，以及所有显示器控制动作。
 /// 对应原版 App 类的职责（不含 UI 控件，UI 由各 View 负责）。
 final class AppState: ObservableObject {
-    let adb = AdbClient()
+    var adb = AdbClient()
+    /// 多显示器同时连接模式（实验性，默认关闭；关闭时与单屏原版行为 100% 一致）
+    @Published var multiDeviceModeEnabled: Bool = UserDefaults.standard.bool(forKey: "multi_device_mode_enabled")
+    /// 多显示器模式下是否将高频画面调节（背光/模式/精密控光）同步到所有已连显示器
+    @Published var multiDeviceSyncEnabled: Bool = UserDefaults.standard.bool(forKey: "multi_device_sync_enabled") {
+        didSet { UserDefaults.standard.set(multiDeviceSyncEnabled, forKey: "multi_device_sync_enabled") }
+    }
+    @Published var multiDevicePool = MultiDeviceSessionPool()
+    var sessionClients: [String: AdbClient] = [:]
     let hotkeyManager = HotkeyManager()
     var connectionIntent = ConnectionIntent()
     private var pageRefreshIntent = PageRefreshIntent()
@@ -212,7 +220,7 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(showVolumeOSD, forKey: "show_volume_osd") }
     }
 
-    private var hdrLastState: Bool?
+    var hdrLastState: Bool?
     private var logFileHandle: FileHandle?
     private var logFileURL: URL?
     private var sourcePollTimer: Timer?
@@ -337,7 +345,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func cancelAllPendingWorkAndTimers() {
+    func cancelAllPendingWorkAndTimers() {
         startupConnectWork?.cancel()
         startupConnectWork = nil
         pendingRefreshWork?.cancel()
@@ -747,6 +755,10 @@ final class AppState: ObservableObject {
     func connect(isAuto: Bool = false) {
         let ip = ipInput.trimmingCharacters(in: .whitespaces)
         guard !ip.isEmpty else { log("请输入显示器 IP 地址"); return }
+        if multiDeviceModeEnabled && !isAuto {
+            connectMultiDevice(ip: ip)
+            return
+        }
         let previousIP = adb.ip
         let isSwitchingDevice = !previousIP.isEmpty && previousIP != ip
         if isSwitchingDevice {
@@ -876,6 +888,10 @@ final class AppState: ObservableObject {
     }
 
     func disconnectAdb() {
+        if multiDeviceModeEnabled && !adb.ip.isEmpty {
+            disconnectMultiDevice(ip: adb.ip)
+            return
+        }
         pendingPresetSave?.cancel()
         pendingPresetSave = nil
         cancelAllPendingWorkAndTimers()
@@ -970,6 +986,12 @@ final class AppState: ObservableObject {
 
     func selectScannedDevice(_ ip: String) {
         guard !ip.isEmpty else { selectedDevice = ""; return }
+        if multiDeviceModeEnabled {
+            selectedDevice = ip
+            ipInput = ip
+            activateMultiDeviceSession(ip: ip)
+            return
+        }
         if case .connecting = connectionStatus { log("正在连接显示器，请等待连接完成"); return }
         if case .scanning = connectionStatus { log("正在扫描内网，请等待扫描完成"); return }
         selectedDevice = ip
@@ -1439,6 +1461,9 @@ final class AppState: ObservableObject {
                 self.scheduleCoalescedRefresh(delay: 1.2, pages: ["picture"])
             }
         }
+        broadcastToOtherConnectedSessions(description: "模式: \(name)") { client in
+            client.settingsPut("picture_mode", String(target))
+        }
     }
 
     func resetCurrentMode() {
@@ -1509,6 +1534,15 @@ final class AppState: ObservableObject {
                 }
             }
         }
+        broadcastToOtherConnectedSessions(description: "\(title): \(value)") { client in
+            try? client.batchWrites {
+                if let jniKey {
+                    client.jniSet(key: jniKey, value: String(value))
+                    client.refreshPq()
+                }
+                client.settingsPutBatch(settingsKeys.map { ($0, String(value)) })
+            }
+        }
     }
 
     func setColorTemp(_ sv: Int) {
@@ -1574,6 +1608,14 @@ final class AppState: ObservableObject {
                 self.adb.settingsPut("picture_local_dimming", String(value))
                 self.adb.settingsPut("tv_picture_video_local_dimming", String(value))
                 self.adb.refreshPq()
+            }
+        }
+        broadcastToOtherConnectedSessions(description: "精密控光: \(value)") { client in
+            try? client.batchWrites {
+                client.jniSet(key: "g_video__vid_local_dimming", value: String(value))
+                client.settingsPut("picture_local_dimming", String(value))
+                client.settingsPut("tv_picture_video_local_dimming", String(value))
+                client.refreshPq()
             }
         }
     }
@@ -3552,9 +3594,9 @@ final class AppState: ObservableObject {
 
     /// 音量预览值：连按/长按时拿它当基准；设备回读只在空闲时刷新，
     /// 不会因为中间某次回读跳变把音量带回旧值。
-    private var mediaVolumePreview: Int?
+    var mediaVolumePreview: Int?
     /// 最近一次真正下发到设备的音量
-    private var mediaVolumeHardware: Int?
+    var mediaVolumeHardware: Int?
     /// 设备当前是否静音（nil = 未知）
     @Published var mediaVolumeMuted: Bool?
     /// 连按期间出现过「静音状态下按音量键」，收尾时需要先解除静音

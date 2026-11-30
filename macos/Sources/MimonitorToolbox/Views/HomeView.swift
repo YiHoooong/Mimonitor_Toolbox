@@ -145,6 +145,63 @@ struct HomeView: View {
                     }
                 }
 
+                if state.multiDeviceModeEnabled {
+                    SectionCard(title: "多显示器连接管理（已连 \(state.connectedDeviceCount) 台）") {
+                        HStack(spacing: 12) {
+                            Button("一键全部连接") { state.connectAllKnownDevices() }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(state.devicePickerIPs.isEmpty)
+                            Toggle("同步调节全部已连显示器", isOn: $state.multiDeviceSyncEnabled)
+                                .toggleStyle(.checkbox)
+                            Spacer()
+                        }
+
+                        if state.devicePickerIPs.isEmpty {
+                            Text("暂无已知显示器，请先点击「扫描内网」或输入 IP 连接添加。")
+                                .font(.callout)
+                                .foregroundColor(.secondary)
+                        } else {
+                            VStack(spacing: 8) {
+                                ForEach(state.devicePickerIPs, id: \.self) { ip in
+                                    let sessionStatus = state.sessionStatus(forIP: ip)
+                                    let isActive = state.isConnected && state.adb.ip == ip
+                                    HStack(spacing: 10) {
+                                        Circle()
+                                            .fill(sessionStatus.isConnected ? Color.green : (sessionStatus.isConnecting ? Color.orange : Color.secondary.opacity(0.4)))
+                                            .frame(width: 8, height: 8)
+                                        Text(state.deviceDisplayLabel(forIP: ip))
+                                            .fontWeight(isActive ? .semibold : .regular)
+                                        if isActive {
+                                            Text("当前控制")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 6)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.18), in: Capsule())
+                                                .foregroundColor(.accentColor)
+                                        }
+                                        Spacer()
+                                        if sessionStatus.isConnecting {
+                                            ProgressView().controlSize(.small)
+                                            Text("连接中...").font(.caption).foregroundColor(.secondary)
+                                        } else if sessionStatus.isConnected {
+                                            if !isActive {
+                                                Button("设为当前") { state.activateMultiDeviceSession(ip: ip) }
+                                                    .controlSize(.small)
+                                            }
+                                            Button("断开") { state.disconnectMultiDevice(ip: ip) }
+                                                .controlSize(.small)
+                                        } else {
+                                            Button("连接") { state.connectMultiDevice(ip: ip) }
+                                                .controlSize(.small)
+                                        }
+                                    }
+                                    .padding(.vertical, 4)
+                                }
+                            }
+                        }
+                    }
+                }
+
                 SectionCard(title: "实时操作日志") {
                     ScrollViewReader { proxy in
                         ScrollView {

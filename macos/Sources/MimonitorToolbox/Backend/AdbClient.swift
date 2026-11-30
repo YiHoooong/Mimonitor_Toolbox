@@ -149,7 +149,14 @@ final class AdbClient {
         self.connectionMode = connectionMode
     }
 
-    var serial: String { ip.isEmpty ? "" : "\(ip):5555" }
+    /// 将 IP 或 `host:port` 规范化为 ADB serial（未显式指定端口时默认补 `:5555`）。
+    static func serial(for ip: String) -> String {
+        let trimmed = ip.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        return trimmed.contains(":") ? trimmed : "\(trimmed):5555"
+    }
+
+    var serial: String { Self.serial(for: ip) }
 
     var isDaemonMode: Bool {
         daemonStateLock.lock()
@@ -596,7 +603,7 @@ final class AdbClient {
             stopDaemon(nonBlockingForwardRemoval: true)
         }
         guard !ip.isEmpty else { return "" }
-        return run(["disconnect", "\(ip):5555"], timeout: 5, useChannelLock: false).output
+        return run(["disconnect", Self.serial(for: ip)], timeout: 5, useChannelLock: false).output
     }
 
     /// 等设备进入 device 状态。
@@ -994,7 +1001,7 @@ final class AdbClient {
             lifecycleLock.unlock()
             if !blocked {
                 _ = run(
-                    ["-s", "\(oldIp):5555", "forward", "--remove", "tcp:\(oldPort)"],
+                    ["-s", Self.serial(for: oldIp), "forward", "--remove", "tcp:\(oldPort)"],
                     timeout: 2,
                     useChannelLock: !nonBlockingForwardRemoval
                 )

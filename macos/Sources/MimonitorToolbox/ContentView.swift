@@ -11,6 +11,32 @@ struct ContentView: View {
             // 全部交给系统：List + .sidebar 提供原生选中态、悬停、拖拽和键盘导航，
             // NavigationSplitView 则让侧边栏用上系统材质，并自动延伸到标题栏下方。
             List(selection: $selection) {
+                if state.multiDeviceModeEnabled && state.connectedSessionIPs.count >= 2 {
+                    Section("当前控制（\(state.connectedSessionIPs.count) 台在线）") {
+                        ForEach(state.connectedSessionIPs, id: \.self) { ip in
+                            let isActive = state.adb.ip == ip
+                            Button {
+                                state.activateMultiDeviceSession(ip: ip)
+                            } label: {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(isActive ? Color.green : Color.secondary.opacity(0.4))
+                                        .frame(width: 7, height: 7)
+                                    Text(state.deviceDisplayLabel(forIP: ip))
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                    Spacer()
+                                    if isActive {
+                                        Image(systemName: "checkmark")
+                                            .font(.caption2)
+                                            .foregroundColor(.accentColor)
+                                    }
+                                }
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
                 Section("显示器") {
                     pageRows([.home, .picture, .game, .source, .light, .remote])
                 }

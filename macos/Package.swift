@@ -16,7 +16,8 @@ targets += [
 targets += [
     .target(name: "MimonitorToolbox", dependencies: ["MimonitorPresetCore"],
             path: "Sources/MimonitorToolbox",
-            exclude: ["App.swift", "AppState.swift", "AppState+Presets.swift", "ContentView.swift", "MenuBarCatalog.swift",
+            exclude: ["App.swift", "AppState.swift", "AppState+Presets.swift", "AppState+MultiDevice.swift",
+                      "ContentView.swift", "MenuBarCatalog.swift",
                       "NetworkScan.swift", "Platform", "Views"]),
 ]
 #endif
