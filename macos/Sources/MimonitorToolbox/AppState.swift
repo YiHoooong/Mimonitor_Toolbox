@@ -368,6 +368,8 @@ final class AppState: ObservableObject {
     private var monitorTimer: Timer?
     private var startupConnectWork: DispatchWorkItem?
     private var terminateObserver: NSObjectProtocol?
+    private var displayLifecycleObservers: [NSObjectProtocol] = []
+    private var displayRecoveryWork: DispatchWorkItem?
     private var sourcePollArmed = false
     private var monitorChecking = false
     private var monitorTick = 0
@@ -398,7 +400,8 @@ final class AppState: ObservableObject {
             selectedDevice = ipInput
         }
         startPresetFeatures()
-        log("系统就绪，等待连接...（连接模式：\(connectionMode.shortLabel)）")
+        let buildRevision = Bundle.main.object(forInfoDictionaryKey: "MimonitorBuildRevision") as? String ?? "source"
+        log("系统就绪，等待连接...（连接模式：\(connectionMode.shortLabel) · build=\(buildRevision) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)）")
         if FileManager.default.isExecutableFile(atPath: adb.adbPath) {
             log("ADB: \(adb.adbPath)")
         } else {
@@ -416,26 +419,33 @@ final class AppState: ObservableObject {
             guard let self, self.hotkeyDebugEnabled else { return }
             self.log("媒体键诊断: 类型 \(keyType) \(isDown ? "按下" : "抬起")")
         }
+        hotkeyManager.onKeyEvent = { [weak self] event in
+            guard let self, self.hotkeyDebugEnabled else { return }
+            let keyCode = event.getIntegerValueField(.keyboardEventKeycode)
+            let now = Date()
+            let isMediaKey = [72, 73, 74, 144, 145].contains(keyCode)
+            guard isMediaKey || now.timeIntervalSince(self.lastKeyEventLogAt) >= 1.0 else { return }
+            self.lastKeyEventLogAt = now
+            self.log("按键诊断: keyDown code=\(keyCode) · \(self.hotkeyManager.diagnosticStatus)")
+        }
         // 媒体键拦截门：亮度键看多屏焦点，音量键看当前默认音频输出，其余一律放行。
         hotkeyManager.shouldHandleMediaKey = { [weak self] keyType in
             guard let self else { return false }
             // 不能处理时交给系统：断开/预设期间如果还吞掉事件，用户会得到“按键没反应”。
-            guard self.isConnected,
-                  !self.isPresetBusy,
-                  !self.presetConfiguration.applicationIncomplete else { return false }
-            if HotkeyManager.isBrightnessKeyType(keyType) {
-                return self.shouldHandleMediaBrightnessForFocus()
-            }
-            if HotkeyManager.isVolumeKeyType(keyType) {
-                return self.shouldHandleNativeVolume()
-            }
-            return false
+            let allowed = self.shouldHandleMediaKey(keyType)
+            self.logMediaKeyDecision(keyType: keyType, allowed: allowed)
+            return allowed
         }
         hotkeyManager.onTapDisabled = { [weak self] in
-            self?.log("快捷键诊断: 事件监听被系统禁用，已重新启用")
+            self?.log("快捷键诊断: 事件监听被系统禁用，已尝试恢复 · \(self?.hotkeyManager.diagnosticStatus ?? "")")
         }
+        startObservingDisplayLifecycle()
         applyHotkeys()
         hotkeyManager.start()
+        logMediaKeyEnvironment("startup")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
+            self?.logMediaKeyEnvironment("startup-delayed")
+        }
         updateHdrMemoryStatus()
         updateFreesyncMemoryStatus()
         updateCrosshairModeStatus()
@@ -502,19 +512,112 @@ final class AppState: ObservableObject {
         mediaBrightnessFastGeneration &+= 1
         mediaBrightnessExternalWriteEpoch &+= 1
         mediaVolumeExternalWriteEpoch &+= 1
+        mediaVolumeReadGeneration &+= 1
         mediaBrightnessFastInFlight = false
         mediaBrightnessPreview = nil
         mediaBrightnessHardware = nil
+        HUDWindow.shared.endCountdown()
+    }
+
+    func resetMediaControlState(invalidatePages: Bool = true) {
+        pendingRefreshWork?.cancel()
+        pendingRefreshWork = nil
+        mediaBrightnessCommit?.cancel()
+        mediaBrightnessCommit = nil
+        mediaBrightnessIdleWork?.cancel()
+        mediaBrightnessIdleWork = nil
         mediaVolumeCommit?.cancel()
         mediaVolumeCommit = nil
-        HUDWindow.shared.endCountdown()
+        mediaBrightnessFastGeneration &+= 1
+        mediaBrightnessExternalWriteEpoch &+= 1
+        mediaVolumeExternalWriteEpoch &+= 1
+        mediaBrightnessFastInFlight = false
+        mediaBrightnessCommitInFlight = false
+        mediaBrightnessCommitGeneration &+= 1
+        mediaVolumeCommitInFlight = false
+        mediaBrightnessPreview = nil
+        mediaBrightnessHardware = nil
+        mediaVolumePreview = nil
+        mediaVolumeHardware = nil
+        mediaVolumeMuted = nil
+        mediaVolumeNeedsUnmute = false
+        mediaMuteToggleInFlight = false
+        mediaMuteQueryGeneration &+= 1
+        mediaVolumeFallbackLogged = false
+        if invalidatePages {
+            for page in Self.refreshablePages {
+                _ = pageRefreshIntent.begin(page)
+            }
+        }
+    }
+
+    func invalidateMediaBrightnessForExternalWrite() {
+        mediaBrightnessCommit?.cancel()
+        mediaBrightnessCommit = nil
+        mediaBrightnessIdleWork?.cancel()
+        mediaBrightnessIdleWork = nil
+        mediaBrightnessFastGeneration &+= 1
+        mediaBrightnessCommitGeneration &+= 1
+        mediaBrightnessExternalWriteEpoch &+= 1
+        mediaBrightnessFastInFlight = false
+        mediaBrightnessCommitInFlight = false
+        mediaBrightnessPreview = nil
+        mediaBrightnessHardware = nil
+    }
+
+    private func startObservingDisplayLifecycle() {
+        let workspaceCenter = NSWorkspace.shared.notificationCenter
+        let notifications: [(NotificationCenter, Notification.Name)] = [
+            (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
+            (workspaceCenter, NSWorkspace.screensDidWakeNotification),
+            (workspaceCenter, NSWorkspace.didWakeNotification),
+            (workspaceCenter, NSWorkspace.sessionDidBecomeActiveNotification),
+        ]
+        displayLifecycleObservers = notifications.map { center, name in
+            center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.scheduleDisplayRecovery(reason: name.rawValue)
+            }
+        }
+    }
+
+    private func scheduleDisplayRecovery(reason: String) {
+        guard !shuttingDown else { return }
+        displayRecoveryWork?.cancel()
+        let work = DispatchWorkItem { [weak self] in
+            guard let self, !self.shuttingDown else { return }
+            self.resetMediaControlState(invalidatePages: false)
+            let started = self.hotkeyManager.restart()
+            AudioOutputMonitor.invalidateCache(reason: "display-recovery")
+            self.logMediaKeyEnvironment("display-recovery:\(reason)")
+            if self.isConnected {
+                self.loadedPages.remove("picture")
+                self.loadedPages.remove("source")
+                self.loadingPages.remove("picture")
+                self.loadingPages.remove("source")
+                self.refreshPage("picture")
+                self.refreshPage("source")
+                self.refreshMediaVolumeState()
+                self.runMediaControlHealthCheck(reason: "display-recovery")
+            }
+            self.log("显示环境恢复: \(reason) · tap=\(started ? "ok" : "failed")")
+        }
+        displayRecoveryWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.75, execute: work)
     }
 
     /// 退出清理：停自愈/定时器并 kill 本应用独占的 adb server。
     private func cleanupOnExit() {
         shuttingDown = true
+        displayRecoveryWork?.cancel()
+        displayRecoveryWork = nil
+        for observer in displayLifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        displayLifecycleObservers.removeAll()
         connectionIntent.disconnect()
         cancelAllPendingWorkAndTimers()
+        resetMediaControlState()
         sourcePollTimer?.invalidate()
         sourcePollTimer = nil
         hdrPollTimer?.invalidate()
@@ -529,9 +632,11 @@ final class AppState: ObservableObject {
         logFileHandle = nil
         adb.stopDaemonWatch()
         adb.killServer()
+        hotkeyManager.stop()
     }
 
     deinit {
+        displayRecoveryWork?.cancel()
         startupConnectWork?.cancel()
         sourcePollTimer?.invalidate()
         hdrPollTimer?.invalidate()
@@ -541,6 +646,11 @@ final class AppState: ObservableObject {
         pendingPresetSave?.cancel()
         if let observer = presetWakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(observer) }
         if let observer = terminateObserver { NotificationCenter.default.removeObserver(observer) }
+        for observer in displayLifecycleObservers {
+            NotificationCenter.default.removeObserver(observer)
+            NSWorkspace.shared.notificationCenter.removeObserver(observer)
+        }
+        hotkeyManager.stop()
     }
 
     func setConnectionMode(_ mode: ConnectionMode) {
@@ -548,17 +658,7 @@ final class AppState: ObservableObject {
         connectionMode = mode
         mode.save()
         log("连接模式已切换为：\(mode.label)")
-        mediaBrightnessCommit?.cancel()
-        mediaBrightnessCommit = nil
-        mediaBrightnessIdleWork?.cancel()
-        mediaBrightnessIdleWork = nil
-        mediaVolumeCommit?.cancel()
-        mediaVolumeCommit = nil
-        mediaBrightnessFastGeneration &+= 1
-        mediaBrightnessExternalWriteEpoch &+= 1
-        mediaVolumeExternalWriteEpoch &+= 1
-        mediaBrightnessPreview = nil
-        mediaBrightnessHardware = nil
+        resetMediaControlState(invalidatePages: false)
 
         let connectedNow = isConnected
         let request = connectionIntent.generation
@@ -733,6 +833,7 @@ final class AppState: ObservableObject {
                     self.adb.ip = ""
                     self.adb.resetDaemonState(removeForward: false)
                     self.connectionStatus = .disconnected
+                    self.resetMediaControlState()
                     self.currentValues = [:]
                     self.loadedPages = []
                     self.loadingPages = []
@@ -916,6 +1017,7 @@ final class AppState: ObservableObject {
             pendingPresetSave?.cancel()
             pendingPresetSave = nil
             cancelAllPendingWorkAndTimers()
+            resetMediaControlState()
             for page in Self.refreshablePages {
                 _ = pageRefreshIntent.begin(page)
             }
@@ -1046,6 +1148,7 @@ final class AppState: ObservableObject {
         pendingPresetSave?.cancel()
         pendingPresetSave = nil
         cancelAllPendingWorkAndTimers()
+        resetMediaControlState()
         for page in Self.refreshablePages {
             _ = pageRefreshIntent.begin(page)
         }
@@ -1696,8 +1799,13 @@ final class AppState: ObservableObject {
             mediaBrightnessIdleWork?.cancel()
             mediaBrightnessIdleWork = nil
             mediaBrightnessFastGeneration &+= 1
+            mediaBrightnessFastInFlight = false
             // 滑块/菜单/自定义热键是权威写入；正在跑的按键快速路径不能再用旧 target 回写。
-            if jniRampFrom == nil { mediaBrightnessExternalWriteEpoch &+= 1 }
+            if jniRampFrom == nil {
+                mediaBrightnessCommitInFlight = false
+                mediaBrightnessCommitGeneration &+= 1
+                mediaBrightnessExternalWriteEpoch &+= 1
+            }
             mediaBrightnessPreview = value
             mediaBrightnessHardware = value
         }
@@ -3615,6 +3723,7 @@ final class AppState: ObservableObject {
     private var mediaBrightnessCommit: DispatchWorkItem?
     /// 是否有一次下发正在跑（设备队列里跑渐变 + 等完成信号，约 0.4s）
     private var mediaBrightnessCommitInFlight = false
+    private var mediaBrightnessCommitGeneration: UInt64 = 0
     /// Daemon 快速跟随：同一时间最多一个 JNI 写在途，新按键只覆盖最新目标。
     private var mediaBrightnessFastInFlight = false
     /// 每次按键自增，用来让已经排队的旧 settings 落盘失效。
@@ -3711,11 +3820,14 @@ final class AppState: ObservableObject {
         guard let value = mediaBrightnessPreview, mediaBrightnessHardware != value else { return }
         // 从「已下发到硬件的值」出发做渐变；首次没有记录时以设备当前值为起点。
         let from = mediaBrightnessHardware ?? intValue("picture_backlight", default: value)
+        let commitGeneration = mediaBrightnessCommitGeneration
+        mediaBrightnessCommitGeneration &+= 1
         mediaBrightnessCommitInFlight = true
         setPictureSlider(title: "背光", value: value, jniKey: "g_disp__disp_back_light",
                          settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                          syncItem: "backlight", jniRampFrom: from) { [weak self] in
             guard let self else { return }
+            guard self.mediaBrightnessCommitGeneration == commitGeneration else { return }
             self.mediaBrightnessCommitInFlight = false
             // 如果切换到 Daemon 模式时还有旧提交在跑，等它结束后立即接上快速路径。
             if self.adb.isDaemonChannelReady {
@@ -3763,10 +3875,14 @@ final class AppState: ObservableObject {
                 }
             }
             DispatchQueue.main.async {
-                self.mediaBrightnessFastInFlight = false
                 // 滑块/菜单/预设已经接管时，旧 target 不能覆盖新的硬件基准，
                 // 也不能再从旧起点 pump 一次（否则会先掉回旧值再升上去）。
-                guard current, self.mediaBrightnessExternalWriteEpoch == writeEpoch else { return }
+                guard self.mediaBrightnessExternalWriteEpoch == writeEpoch else { return }
+                self.mediaBrightnessFastInFlight = false
+                guard current,
+                      self.isConnected,
+                      self.connectionIntent.isCurrent(request),
+                      self.adb.ip == identity else { return }
                 self.mediaBrightnessHardware = target
                 if self.mediaBrightnessPreview != self.mediaBrightnessHardware {
                     self.pumpMediaBrightnessFast()
@@ -3833,8 +3949,10 @@ final class AppState: ObservableObject {
     private var mediaVolumeCommitInFlight = false
     /// 外部写入（滑块/菜单）的代际；按键提交完成时用它判断自己是否已被接管。
     private var mediaVolumeExternalWriteEpoch = 0
+    private var mediaVolumeReadGeneration: UInt64 = 0
     /// 是否正在进行未知静音状态的首次探测切换
     private var mediaMuteToggleInFlight = false
+    private var mediaMuteQueryGeneration: UInt64 = 0
     /// 回退通道只提示一次，避免连按刷屏
     private var mediaVolumeFallbackLogged = false
 
@@ -3857,20 +3975,23 @@ final class AppState: ObservableObject {
         guard mediaVolumePreview == nil || mediaVolumePreview == mediaVolumeHardware else { return }
         let request = connectionIntent.generation
         let identity = adb.ip
+        let client = adb
+        let readGeneration = mediaVolumeReadGeneration
         runBackground {
             var volume: Int?
             var muted: Bool?
-            if self.adb.isDaemonMode,
-               let q = try? self.adb.daemonQuery(flags: ["volume", "muted"]) {
+            if client.isDaemonMode,
+               let q = try? client.daemonQuery(flags: ["volume", "muted"]) {
                 if let rv = q.flags["volume"], let v = Int(rv), (0...100).contains(v) { volume = v }
                 if let rm = q.flags["muted"] { muted = (rm == "1" || rm.lowercased() == "true") }
             }
-            if volume == nil { volume = self.adb.mediaVolume() }
-            if muted == nil { muted = self.adb.mediaMuted() }
+            if volume == nil { volume = client.mediaVolume() }
+            if muted == nil { muted = client.mediaMuted() }
             DispatchQueue.main.async {
                 guard self.isConnected,
                       self.connectionIntent.isCurrent(request),
                       self.adb.ip == identity,
+                      self.mediaVolumeReadGeneration == readGeneration,
                       !self.mediaVolumeCommitInFlight,
                       self.mediaVolumeCommit == nil else { return }
                 if let volume {
@@ -3879,6 +4000,125 @@ final class AppState: ObservableObject {
                     self.currentValues["volume_music_speaker"] = String(volume)
                 }
                 if let muted { self.mediaVolumeMuted = muted }
+            }
+        }
+    }
+
+    private struct MediaKeyDecision {
+        let reason: String
+        let detail: String
+
+        var rawValue: String {
+            "reason=\(reason) \(detail)"
+        }
+    }
+
+    private func mediaKeyDecision(for keyType: Int32) -> MediaKeyDecision {
+        guard isConnected else {
+            return MediaKeyDecision(reason: "disconnected", detail: "connection=\(connectionStatus)")
+        }
+        if isPresetBusy {
+            return MediaKeyDecision(reason: "preset-busy", detail: "operation=\(presetOperationText)")
+        }
+        if presetConfiguration.applicationIncomplete {
+            return MediaKeyDecision(reason: "preset-incomplete", detail: "preset=\(activePresetName)")
+        }
+        if HotkeyManager.isBrightnessKeyType(keyType) {
+            guard shouldHandleMediaBrightnessForFocus() else {
+                return MediaKeyDecision(reason: "brightness-focus",
+                                        detail: "focus=\(focusedDisplayID() ?? 0) target=\(targetMonitorDisplayID ?? 0)")
+            }
+            return MediaKeyDecision(reason: "allowed", detail: "channel=brightness")
+        }
+        if HotkeyManager.isVolumeKeyType(keyType) {
+            guard mediaVolumeKeysEnabled else {
+                return MediaKeyDecision(reason: "volume-disabled", detail: "keys=false")
+            }
+            guard mediaVolumeOutputGateEnabled else {
+                return MediaKeyDecision(reason: "allowed", detail: "channel=volume gate=off")
+            }
+            let cached = AudioOutputMonitor.diagnosticStatus
+            let live = AudioOutputMonitor.defaultOutputDeviceName() ?? "nil"
+            let allowed = AudioOutputMonitor.defaultOutputMatches(configuredName: mediaVolumeOutputName)
+            return MediaKeyDecision(
+                reason: allowed ? "allowed" : "audio-output-mismatch",
+                detail: "configured=\"\(mediaVolumeOutputName)\" live=\"\(live)\" \(cached)")
+        }
+        return MediaKeyDecision(reason: "unhandled-key-type", detail: "keyType=\(keyType)")
+    }
+
+    private func shouldHandleMediaKey(_ keyType: Int32) -> Bool {
+        guard isConnected, !isPresetBusy, !presetConfiguration.applicationIncomplete else { return false }
+        if HotkeyManager.isBrightnessKeyType(keyType) {
+            return shouldHandleMediaBrightnessForFocus()
+        }
+        if HotkeyManager.isVolumeKeyType(keyType) {
+            return shouldHandleNativeVolume()
+        }
+        return false
+    }
+
+    private var lastMediaKeyDecisionSignature = ""
+    private var lastMediaKeyDecisionAt = Date.distantPast
+    private var lastKeyEventLogAt = Date.distantPast
+
+    private func logMediaKeyDecision(keyType: Int32, allowed: Bool) {
+        guard hotkeyDebugEnabled else { return }
+        let decision = mediaKeyDecision(for: keyType)
+        let signature = "\(keyType):\(decision.rawValue)"
+        let now = Date()
+        if signature == lastMediaKeyDecisionSignature,
+           now.timeIntervalSince(lastMediaKeyDecisionAt) < 1.0 {
+            return
+        }
+        lastMediaKeyDecisionSignature = signature
+        lastMediaKeyDecisionAt = now
+        log("媒体键诊断: 类型 \(keyType) \(allowed ? "允许接管" : "交回系统")"
+            + " · reason=\(decision.reason) \(decision.detail)"
+            + " · \(hotkeyManager.diagnosticStatus)")
+    }
+
+    private func logMediaKeyEnvironment(_ reason: String) {
+        guard hotkeyDebugEnabled else { return }
+        let live = AudioOutputMonitor.defaultOutputDeviceName() ?? "nil"
+        log("媒体键环境: \(reason) · \(hotkeyManager.diagnosticStatus)"
+            + " · \(AudioOutputMonitor.diagnosticStatus) live=\"\(live)\""
+            + " · connected=\(isConnected) daemonReady=\(adb.isDaemonChannelReady)")
+    }
+
+    private func runMediaControlHealthCheck(reason: String) {
+        guard hotkeyDebugEnabled, isConnected else { return }
+        let request = connectionIntent.generation
+        let identity = adb.ip
+        let client = adb
+        runBackground {
+            var backlight: String?
+            var volume: Int?
+            if client.isDaemonMode,
+               let query = try? client.daemonQuery(
+                settingsKeys: ["picture_backlight"],
+                jniKeys: ["g_disp__disp_back_light"],
+                flags: ["volume"]
+               ) {
+                backlight = query.jni["g_disp__disp_back_light"].map(String.init)
+                if backlight == nil { backlight = query.settings["picture_backlight"] }
+                if let raw = query.flags["volume"], let value = Int(raw), (0...100).contains(value) {
+                    volume = value
+                }
+            } else {
+                let values = client.settingsGetBatch(["picture_backlight"])
+                backlight = values["picture_backlight"]
+                if let hardware = client.jniBatchGet(keys: ["g_disp__disp_back_light"])["g_disp__disp_back_light"] {
+                    backlight = hardware
+                }
+                volume = client.mediaVolume()
+            }
+            if volume == nil { volume = client.mediaVolume() }
+            let backlightValue = backlight ?? "nil"
+            let volumeValue = volume.map(String.init) ?? "nil"
+            DispatchQueue.main.async {
+                guard self.connectionIntent.isCurrent(request), self.adb.ip == identity else { return }
+                self.log("控制通道诊断: \(reason) · backlight=\(backlightValue) volume=\(volumeValue)")
             }
         }
     }
@@ -3943,17 +4183,18 @@ final class AppState: ObservableObject {
         let request = connectionIntent.generation
         let identity = adb.ip
         let writeEpoch = mediaVolumeExternalWriteEpoch
+        mediaVolumeReadGeneration &+= 1
         mediaVolumeNeedsUnmute = false
         mediaVolumeCommitInFlight = true
         let showUI = showVolumeOSD
         runBackground {
             let usedBinder = self.adb.setMediaVolume(value, unmuteFirst: unmute, showUI: showUI)
             DispatchQueue.main.async {
-                self.mediaVolumeCommitInFlight = false
                 guard self.isConnected,
                       self.connectionIntent.isCurrent(request),
                       self.adb.ip == identity,
                       self.mediaVolumeExternalWriteEpoch == writeEpoch else { return }
+                self.mediaVolumeCommitInFlight = false
                 self.mediaVolumeHardware = value
                 if !usedBinder, !self.mediaVolumeFallbackLogged {
                     self.mediaVolumeFallbackLogged = true
@@ -3973,8 +4214,11 @@ final class AppState: ObservableObject {
         if shouldUnmute { mediaVolumeMuted = false }
         // 滑块/菜单是权威写入：取消按键尾部提交，并让在途按键提交完成时不要回写旧值。
         mediaVolumeExternalWriteEpoch &+= 1
+        mediaVolumeReadGeneration &+= 1
+        mediaMuteQueryGeneration &+= 1
         mediaVolumeCommit?.cancel()
         mediaVolumeCommit = nil
+        mediaVolumeCommitInFlight = false
         mediaVolumeNeedsUnmute = false
         mediaVolumePreview = target
         mediaVolumeHardware = target
@@ -4015,14 +4259,18 @@ final class AppState: ObservableObject {
             mediaMuteToggleInFlight = true
             let request = connectionIntent.generation
             let identity = adb.ip
+            let client = adb
+            mediaMuteQueryGeneration &+= 1
+            let queryGeneration = mediaMuteQueryGeneration
             // 状态未知（刚连接/被外部改过）：先回读再切换
             runBackground {
-                let current = self.adb.mediaMuted() ?? false
+                let current = client.mediaMuted() ?? false
                 DispatchQueue.main.async {
-                    self.mediaMuteToggleInFlight = false
                     guard self.isConnected,
                           self.connectionIntent.isCurrent(request),
-                          self.adb.ip == identity else { return }
+                          self.adb.ip == identity,
+                          self.mediaMuteQueryGeneration == queryGeneration else { return }
+                    self.mediaMuteToggleInFlight = false
                     self.applyMediaMute(!current, showHUD: showHUD, allowNativeOSD: allowNativeOSD)
                 }
             }
@@ -4032,6 +4280,8 @@ final class AppState: ObservableObject {
     private func applyMediaMute(_ muted: Bool, showHUD: Bool = true, allowNativeOSD: Bool = true) {
         let request = connectionIntent.generation
         let identity = adb.ip
+        mediaMuteQueryGeneration &+= 1
+        mediaMuteToggleInFlight = false
         mediaVolumeMuted = muted
         // 更新的静音动作覆盖掉「按键先解除静音」的意图，避免收尾提交把它又打开
         mediaVolumeNeedsUnmute = false

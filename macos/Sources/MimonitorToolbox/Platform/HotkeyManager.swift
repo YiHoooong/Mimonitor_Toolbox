@@ -153,6 +153,14 @@ enum HotkeyMap {
 // MARK: - 全局快捷键监听（CGEventTap）
 
 final class HotkeyManager {
+    protocol EventTap: AnyObject {
+        var isValid: Bool { get }
+        var isEnabled: Bool { get }
+        func setEnabled(_ enabled: Bool)
+        func invalidate()
+        func makeRunLoopSource() -> CFRunLoopSource?
+    }
+
     struct Binding {
         let id: String
         let modifiers: CGEventFlags
@@ -223,8 +231,9 @@ final class HotkeyManager {
 
     private var bindings: [Binding] = []
     private var mediaBindings: [MediaBinding] = []
-    private var eventTap: CFMachPort?
+    private var eventTap: EventTap?
     private var runLoopSource: CFRunLoopSource?
+    private let tapFactory: (HotkeyManager, CGEventMask) -> EventTap?
 
     /// 物理 fn 键是否按下。
     ///
@@ -272,6 +281,14 @@ final class HotkeyManager {
 
     private static let combinedMask: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
 
+    init(tapFactory: ((HotkeyManager, CGEventMask) -> EventTap?)? = nil) {
+        self.tapFactory = tapFactory ?? HotkeyManager.makeSystemTap
+    }
+
+    deinit {
+        stop()
+    }
+
     func register(id: String, modifierName: String, keyName: String) {
         bindings.removeAll { $0.id == id }
         guard modifierName != "无", keyName != "无",
@@ -305,61 +322,41 @@ final class HotkeyManager {
     /// 否则表现就是"快捷键配了但完全没反应"。
     @discardableResult
     func start() -> Bool {
-        if eventTap != nil { return true }
+        if let eventTap, eventTap.isValid, eventTap.isEnabled { return true }
+        if eventTap != nil { stop() }
         // 普通按键是 keyDown；fn 状态来自 flagsChanged；硬件媒体键是 NX_SYSDEFINED。
         let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
             | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
             | (CGEventMask(1) << nxSystemDefinedEventType)
-        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
-        guard let tap = CGEvent.tapCreate(
-            tap: .cgSessionEventTap,
-            place: .headInsertEventTap,
-            options: .defaultTap,
-            eventsOfInterest: mask,
-            callback: { _, type, event, refcon in
-                guard let refcon else { return Unmanaged.passUnretained(event) }
-                let manager = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
-
-                // 回调超时会被系统临时禁用。不重新启用的话快捷键就永久失效了，
-                // 而且表面上完全看不出来（tap 还在，只是收不到事件）。
-                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-                    if let tap = manager.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
-                    manager.refreshFunctionKeyState()
-                    manager.onTapDisabled?()
-                    return Unmanaged.passUnretained(event)
-                }
-
-                if type == .flagsChanged {
-                    manager.handleFlagsChanged(event)
-                } else if type == .keyDown {
-                    manager.receivedKeyEvents += 1
-                    manager.onKeyEvent?(event)
-                    // fn 组合键是标准功能键（fn+F10 就是 F10），不能按媒体键处理。
-                    let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
-                    let functionKeyDown = manager.needsFunctionKeyState(for: keyCode)
-                        ? manager.isFunctionKeyDown : false
-                    // 媒体键若以普通 keyDown 到达（keyCode 72/73/74、144/145），先拦下并吞掉，
-                    // 否则内置屏/系统音量会跟着变。
-                    if manager.handleMediaKeyDown(event, functionKeyDown: functionKeyDown) { return nil }
-                    manager.handle(event, functionKeyDown: functionKeyDown)
-                } else if type.rawValue == nxSystemDefinedEventType {
-                    // 命中我们注册的媒体键就吞掉（返回 nil）；按住 fn 时原样放行。
-                    let functionKeyDown = manager.needsFunctionKeyState ? manager.isFunctionKeyDown : false
-                    if manager.handleSystemDefined(event, functionKeyDown: functionKeyDown) { return nil }
-                }
-                return Unmanaged.passUnretained(event)
-            },
-            userInfo: selfPtr
-        ) else { return false }
+        guard let tap = tapFactory(self, mask) else { return false }
 
         eventTap = tap
-        runLoopSource = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
+        guard let source = tap.makeRunLoopSource() else {
+            tap.setEnabled(false)
+            tap.invalidate()
+            eventTap = nil
+            return false
+        }
+        runLoopSource = source
         if let runLoopSource {
             CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         }
-        CGEvent.tapEnable(tap: tap, enable: true)
+        tap.setEnabled(true)
         refreshFunctionKeyState()
         return true
+    }
+
+    @discardableResult
+    func restart() -> Bool {
+        stop()
+        return start()
+    }
+
+    var diagnosticStatus: String {
+        let tap = eventTap
+        return "exists=\(tap != nil) valid=\(tap?.isValid ?? false) "
+            + "enabled=\(tap?.isEnabled ?? false) fn=\(isFunctionKeyDown) "
+            + "keyEvents=\(receivedKeyEvents) mediaEvents=\(receivedMediaKeyEvents)"
     }
 
     func handleFlagsChanged(_ event: CGEvent) {
@@ -382,12 +379,81 @@ final class HotkeyManager {
     var mediaBindingCount: Int { mediaBindings.count }
 
     func stop() {
-        if let eventTap { CGEvent.tapEnable(tap: eventTap, enable: false) }
+        eventTap?.setEnabled(false)
         if let runLoopSource {
             CFRunLoopRemoveSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
             self.runLoopSource = nil
         }
+        eventTap?.invalidate()
         eventTap = nil
+        isFunctionKeyDown = false
+    }
+
+    private static func makeSystemTap(_ manager: HotkeyManager, mask: CGEventMask) -> EventTap? {
+        let selfPtr = Unmanaged.passUnretained(manager).toOpaque()
+        guard let tap = CGEvent.tapCreate(
+            tap: .cgSessionEventTap,
+            place: .headInsertEventTap,
+            options: .defaultTap,
+            eventsOfInterest: mask,
+            callback: { _, type, event, refcon in
+                guard let refcon else { return Unmanaged.passUnretained(event) }
+                let manager = Unmanaged<HotkeyManager>.fromOpaque(refcon).takeUnretainedValue()
+
+                if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    if let tap = manager.eventTap, tap.isValid {
+                        tap.setEnabled(true)
+                    } else {
+                        manager.restart()
+                    }
+                    manager.refreshFunctionKeyState()
+                    manager.onTapDisabled?()
+                    return Unmanaged.passUnretained(event)
+                }
+
+                if type == .flagsChanged {
+                    manager.handleFlagsChanged(event)
+                } else if type == .keyDown {
+                    manager.receivedKeyEvents += 1
+                    manager.onKeyEvent?(event)
+                    let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+                    let functionKeyDown = manager.needsFunctionKeyState(for: keyCode)
+                        ? manager.isFunctionKeyDown : false
+                    if manager.handleMediaKeyDown(event, functionKeyDown: functionKeyDown) { return nil }
+                    manager.handle(event, functionKeyDown: functionKeyDown)
+                } else if type.rawValue == nxSystemDefinedEventType {
+                    let functionKeyDown = manager.needsFunctionKeyState ? manager.isFunctionKeyDown : false
+                    if manager.handleSystemDefined(event, functionKeyDown: functionKeyDown) { return nil }
+                }
+                return Unmanaged.passUnretained(event)
+            },
+            userInfo: selfPtr
+        ) else { return nil }
+        return SystemEventTap(port: tap)
+    }
+
+    private final class SystemEventTap: EventTap {
+        let port: CFMachPort
+
+        init(port: CFMachPort) {
+            self.port = port
+        }
+
+        var isValid: Bool { CFMachPortIsValid(port) }
+        var isEnabled: Bool { isValid && CGEvent.tapIsEnabled(tap: port) }
+
+        func setEnabled(_ enabled: Bool) {
+            guard isValid else { return }
+            CGEvent.tapEnable(tap: port, enable: enabled)
+        }
+
+        func invalidate() {
+            CFMachPortInvalidate(port)
+        }
+
+        func makeRunLoopSource() -> CFRunLoopSource? {
+            CFMachPortCreateRunLoopSource(kCFAllocatorDefault, port, 0)
+        }
     }
 
     /// `functionKeyDown` 必须来自 `isFunctionKeyDown`（flagsChanged 跟踪），
