@@ -228,13 +228,11 @@ final class HotkeyManager {
 
     /// 物理 fn 键是否按下。
     ///
-    /// **不能用事件自带的 `.maskSecondaryFn` 判断**：macOS 会给所有功能键的
-    /// keyDown 都带上这一位，即使没按 fn（实测 F10 的 flags 是 0x20800000 / 0x800100，
-    /// 两种都带 fn）。只有 `CGEventSource.flagsState` 才反映真实的修饰键状态，
-    /// 不会带这个“幽灵”位。
-    var isFunctionKeyDown: Bool {
-        CGEventSource.flagsState(.combinedSessionState).contains(.maskSecondaryFn)
-    }
+    /// 不能用 `CGEventSource.flagsState(.combinedSessionState)`：方向键、F 键等
+    /// 会在里面留下 `.maskSecondaryFn` / `.maskNumericPad` 的“幽灵位”，方向键后
+    /// 按音量键会被误判成 fn+音量而放行。这里只信 fn 键（keyCode 63）自己的
+    /// flagsChanged，tap 启动/恢复时再用 keyState 校正。
+    private(set) var isFunctionKeyDown = false
 
     /// 只有注册了媒体键或 F1/F2、F10~F12 兜底时才需要查询物理 fn 状态。
     /// 没有这些绑定时，普通打字不应该每个 keyDown 都进一次 WindowServer。
@@ -308,8 +306,9 @@ final class HotkeyManager {
     @discardableResult
     func start() -> Bool {
         if eventTap != nil { return true }
-        // 普通按键是 keyDown；硬件亮度键是 NX_SYSDEFINED（类型 14），两种都要听。
+        // 普通按键是 keyDown；fn 状态来自 flagsChanged；硬件媒体键是 NX_SYSDEFINED。
         let mask = (CGEventMask(1) << CGEventType.keyDown.rawValue)
+            | (CGEventMask(1) << CGEventType.flagsChanged.rawValue)
             | (CGEventMask(1) << nxSystemDefinedEventType)
         let selfPtr = Unmanaged.passUnretained(self).toOpaque()
         guard let tap = CGEvent.tapCreate(
@@ -325,11 +324,14 @@ final class HotkeyManager {
                 // 而且表面上完全看不出来（tap 还在，只是收不到事件）。
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
                     if let tap = manager.eventTap { CGEvent.tapEnable(tap: tap, enable: true) }
+                    manager.refreshFunctionKeyState()
                     manager.onTapDisabled?()
                     return Unmanaged.passUnretained(event)
                 }
 
-                if type == .keyDown {
+                if type == .flagsChanged {
+                    manager.handleFlagsChanged(event)
+                } else if type == .keyDown {
                     manager.receivedKeyEvents += 1
                     manager.onKeyEvent?(event)
                     // fn 组合键是标准功能键（fn+F10 就是 F10），不能按媒体键处理。
@@ -356,7 +358,21 @@ final class HotkeyManager {
             CFRunLoopAddSource(CFRunLoopGetMain(), runLoopSource, .commonModes)
         }
         CGEvent.tapEnable(tap: tap, enable: true)
+        refreshFunctionKeyState()
         return true
+    }
+
+    func handleFlagsChanged(_ event: CGEvent) {
+        let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
+        guard keyCode == CGKeyCode(kVK_Function) else { return }
+        isFunctionKeyDown = event.flags.contains(.maskSecondaryFn)
+    }
+
+    private func refreshFunctionKeyState() {
+        isFunctionKeyDown = CGEventSource.keyState(
+            .combinedSessionState,
+            key: CGKeyCode(kVK_Function)
+        )
     }
 
     /// 已注册的绑定数量（用于诊断）
@@ -374,8 +390,8 @@ final class HotkeyManager {
         eventTap = nil
     }
 
-    /// `functionKeyDown` 必须来自 `isFunctionKeyDown`（flagsState），不能看事件 flags：
-    /// 功能键 keyDown 自带 `.maskSecondaryFn`，直接看会误判。
+    /// `functionKeyDown` 必须来自 `isFunctionKeyDown`（flagsChanged 跟踪），
+    /// 不能看事件 flags，也不能看全局 flagsState。
     func handle(_ event: CGEvent, functionKeyDown: Bool) {
         let keyCode = CGKeyCode(event.getIntegerValueField(.keyboardEventKeycode))
         let flags = event.flags.intersection(Self.combinedMask)

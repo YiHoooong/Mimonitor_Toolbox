@@ -1,6 +1,7 @@
 #if canImport(Cocoa)
 import XCTest
 import Cocoa
+import Carbon.HIToolbox
 @testable import MimonitorToolbox
 
 /// fn+F1/F2、fn+F10~F12 应该作为标准功能键透传给前台应用，
@@ -31,6 +32,49 @@ final class FunctionKeyPassthroughTests: XCTestCase {
             data2: -1
         )!
         return nsEvent.cgEvent!
+    }
+
+    private func flagsChangedEvent(keyCode: CGKeyCode, flags: NSEvent.ModifierFlags) -> CGEvent {
+        let event = NSEvent.keyEvent(
+            with: .flagsChanged,
+            location: .zero,
+            modifierFlags: flags,
+            timestamp: 0,
+            windowNumber: 0,
+            context: nil,
+            characters: "",
+            charactersIgnoringModifiers: "",
+            isARepeat: false,
+            keyCode: UInt16(keyCode)
+        )!
+        return event.cgEvent!
+    }
+
+    // MARK: 物理 fn 键状态
+
+    /// 方向键的 keyDown 会带 `.maskSecondaryFn`，但 fn 键本身没有按下。
+    /// 不能用全局 flagsState 判断，否则方向键后的音量键会被当成 fn+音量放行。
+    func testFunctionKeyStateOnlyTracksFunctionKeyFlagsChanged() {
+        let manager = HotkeyManager()
+        XCTAssertFalse(manager.isFunctionKeyDown)
+
+        manager.handleFlagsChanged(
+            flagsChangedEvent(keyCode: CGKeyCode(kVK_Function), flags: [.function])
+        )
+        XCTAssertTrue(manager.isFunctionKeyDown)
+
+        manager.handleFlagsChanged(
+            flagsChangedEvent(keyCode: CGKeyCode(kVK_Function), flags: [])
+        )
+        XCTAssertFalse(manager.isFunctionKeyDown)
+    }
+
+    func testArrowFlagsChangedDoesNotEnableFunctionKeyState() {
+        let manager = HotkeyManager()
+        manager.handleFlagsChanged(
+            flagsChangedEvent(keyCode: CGKeyCode(kVK_LeftArrow), flags: [.function, .numericPad])
+        )
+        XCTAssertFalse(manager.isFunctionKeyDown)
     }
 
     // MARK: 媒体键兜底绑定（F1/F2、F10~F12）
