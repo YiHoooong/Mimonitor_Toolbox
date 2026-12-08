@@ -524,7 +524,9 @@ private struct MenuBarPopupPicker: NSViewRepresentable {
         @objc func selectionChanged(_ sender: NSPopUpButton) {
             let index = sender.indexOfSelectedItem
             guard index >= 0, index < parent.options.count else { return }
-            parent.onSelect(parent.options[index].value)
+            let value = parent.options[index].value
+            guard value != parent.selectedValue else { return }
+            parent.onSelect(value)
         }
     }
 }

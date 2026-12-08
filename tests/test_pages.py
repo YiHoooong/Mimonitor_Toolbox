@@ -580,6 +580,17 @@ class TrayMenuTests(TrayTestBase):
         set_mode.assert_called_once_with(10, "游戏")
         self._close(window)
 
+    def test_apply_option_skips_when_already_selected(self):
+        window = self._app()
+        window.adb_connected = True
+        window.current_vals["mitv.tvplayer.hdmi.last.source"] = 23
+        with mock.patch.object(window, "_set") as set_fn:
+            window.tray_apply_option("input_source", 23)
+            set_fn.assert_not_called()
+            window.tray_apply_option("input_source", 29)
+            set_fn.assert_called_once_with("mitv.tvplayer.hdmi.last.source", 29, "信号源: DP")
+        self._close(window)
+
     def test_set_value_clamps_and_uses_debounce_path(self):
         window = self._app()
         window.adb_connected = True

@@ -334,6 +334,9 @@ class DisplayFeaturesMixin:
         catalog = self._cycle_action_catalog()
         if entry_id not in catalog:
             return
+        current = self.tray_entry_value(entry_id)
+        if current is not None and int(current) == int(value):
+            return
         _sk, options, _label, exec_fn = catalog[entry_id]
         name = next((n for v, n in options if v == value), str(value))
         exec_fn(value, name)
