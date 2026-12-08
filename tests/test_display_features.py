@@ -4,6 +4,8 @@ from contextlib import nullcontext
 from types import SimpleNamespace
 from unittest import mock
 
+import _isolation  # noqa: F401  配置隔离：见 tests/_isolation.py
+
 
 _qt_application = None
 

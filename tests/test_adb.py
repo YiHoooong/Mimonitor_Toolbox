@@ -1299,6 +1299,29 @@ class AdbSafetyAndProtocolFixesTests(unittest.TestCase):
             ],
         )
 
+    def test_parse_is_displaying_external_source(self):
+        from mimonitor_toolbox import adb
+
+        self.assertTrue(
+            adb.Adb.parse_is_displaying_external_source(
+                "  mCurrentFocus=Window{1a2b3c u0 com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity}\n"
+            )
+        )
+        self.assertTrue(
+            adb.Adb.parse_is_displaying_external_source(
+                "  mCurrentFocus=Window{1a2b3c u0 StatusBar}\n"
+                "  mFocusedApp=AppWindowToken{4d5e6f token=Token{7a8b ActivityRecord{com.xiaomi.mitv.tvplayer/.ExternalSourceActivity}}}\n"
+            )
+        )
+        self.assertFalse(
+            adb.Adb.parse_is_displaying_external_source(
+                "  mCurrentFocus=Window{9a8b7c u0 com.ktcp.tvvideo/com.ktcp.video.activity.HomeActivity}\n"
+                "  mFocusedApp=AppWindowToken{112233 ActivityRecord{com.ktcp.tvvideo/.activity.HomeActivity}}\n"
+            )
+        )
+        self.assertIsNone(adb.Adb.parse_is_displaying_external_source(""))
+        self.assertIsNone(adb.Adb.parse_is_displaying_external_source("error: device offline"))
+
 
 if __name__ == "__main__":
     unittest.main()

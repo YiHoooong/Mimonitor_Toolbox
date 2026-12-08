@@ -583,10 +583,40 @@ class TrayMenuTests(TrayTestBase):
     def test_apply_option_skips_when_already_selected(self):
         window = self._app()
         window.adb_connected = True
+        window.current_vals["picture_mode"] = 10
+        with mock.patch.object(window, "_set_mode") as set_mode:
+            window.tray_apply_option("picture_mode", 10)
+            set_mode.assert_not_called()
+
+        # 同信号源：若当前已在外部信号源画面，不重复切换；若当前在内置 App，切回该信号源
         window.current_vals["mitv.tvplayer.hdmi.last.source"] = 23
-        with mock.patch.object(window, "_set") as set_fn:
+
+        def sync_run(_title, operation, success, failure):
+            try:
+                operation()
+            except Exception:
+                failure()
+            else:
+                success()
+
+        with mock.patch.object(window, "_run_adb_action", side_effect=sync_run), \
+                mock.patch.object(window.adb, "is_displaying_external_source", return_value=True), \
+                mock.patch.object(window.adb, "set_input_source") as set_src, \
+                mock.patch.object(window.adb, "refresh_pq") as refresh_pq:
             window.tray_apply_option("input_source", 23)
-            set_fn.assert_not_called()
+            set_src.assert_not_called()
+            refresh_pq.assert_not_called()
+
+        with mock.patch.object(window, "_run_adb_action", side_effect=sync_run), \
+                mock.patch.object(window.adb, "is_displaying_external_source", return_value=False), \
+                mock.patch.object(window.adb, "set_input_source") as set_src, \
+                mock.patch.object(window.adb, "refresh_pq") as refresh_pq:
+            window.tray_apply_option("input_source", 23)
+            set_src.assert_called_once_with(23, check=True)
+            refresh_pq.assert_called_once_with(check=True)
+
+        # 切换到不同信号源：直接走正常切换路径
+        with mock.patch.object(window, "_set") as set_fn:
             window.tray_apply_option("input_source", 29)
             set_fn.assert_called_once_with("mitv.tvplayer.hdmi.last.source", 29, "信号源: DP")
         self._close(window)

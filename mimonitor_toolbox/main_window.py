@@ -8,12 +8,11 @@ import threading
 import time
 
 from PyQt6 import sip
-from PyQt6.QtCore import QRect, QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QCursor, QIcon, QPainter, QPixmap
+from PyQt6.QtCore import QTimer, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
-    QMenu,
     QSystemTrayIcon,
 )
 from qfluentwidgets import (
@@ -894,9 +893,6 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
             chk.blockSignals(True)
             chk.setChecked(not enabled)
             chk.blockSignals(False)
-
-    def _get_autostart_path(self):
-        return get_autostart_path()
 
     def _get_exe_path(self):
         return get_executable_path()

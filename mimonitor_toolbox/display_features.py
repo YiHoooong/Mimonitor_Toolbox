@@ -8,7 +8,6 @@ from PyQt6.QtGui import QColor
 from PyQt6.QtWidgets import QVBoxLayout, QWidget
 from qfluentwidgets import BodyLabel, FluentStyleSheet, MessageBox, ToggleButton
 
-from .adb import async_run
 from .core import (
     ADJUSTABLE_HOTKEY_PARAMS,
     CUSTOM_COLOR_TEMP_VALUE,
@@ -334,11 +333,13 @@ class DisplayFeaturesMixin:
         catalog = self._cycle_action_catalog()
         if entry_id not in catalog:
             return
-        current = self.tray_entry_value(entry_id)
-        if current is not None and int(current) == int(value):
-            return
         _sk, options, _label, exec_fn = catalog[entry_id]
         name = next((n for v, n in options if v == value), str(value))
+        current = self.tray_entry_value(entry_id)
+        if current is not None and int(current) == int(value):
+            if entry_id == "input_source":
+                self._switch_source_if_not_displayed(int(value), f"信号源: {name}")
+            return
         exec_fn(value, name)
 
     def tray_set_value(self, entry_id, value):
@@ -1166,20 +1167,18 @@ class DisplayFeaturesMixin:
     # ===== 自动任务调度 =====
 
     def initialize_preset_features(self):
-        from PyQt6.QtCore import QTimer as _QTimer
-
         self._auto_task_checking = False
         self._auto_task_active_id = None
         self._auto_task_waiting_id = None
         self._auto_task_deferred_id = None
-        self._auto_task_timer = _QTimer(self)
+        self._auto_task_timer = QTimer(self)
         self._auto_task_timer.setInterval(15000)
         self._auto_task_timer.timeout.connect(self._auto_task_tick)
         self._auto_task_timer.start()
 
         # 改动写回当前预设的去抖定时器：滑条松手到真正回读之间留一段，
         # 免得连点几个控件就来回读好几次设备。
-        self._preset_sync_timer = _QTimer(self)
+        self._preset_sync_timer = QTimer(self)
         self._preset_sync_timer.setSingleShot(True)
         self._preset_sync_timer.setInterval(1200)
         self._preset_sync_timer.timeout.connect(self._sync_active_preset)
@@ -2441,6 +2440,53 @@ class DisplayFeaturesMixin:
                     refresh_pages(("picturePage", "gamePage"), delay_ms=800, force=True)
 
         def failure():
+            self._restore_control_state(k, previous)
+
+        self._run_adb_action(m.split(":", 1)[0], operation, success, failure)
+
+    def _switch_source_if_not_displayed(self, val, m):
+        """点到与当前记录相同的信号源时，先查前台：仅在非信号源画面（如内置 App）时才切回。"""
+        if not self.check_connection():
+            return
+        k = "mitv.tvplayer.hdmi.last.source"
+        previous = self._take_control_previous(k)
+        skipped = [False]
+
+        def operation():
+            checker = getattr(self.adb, "is_displaying_external_source", None)
+            is_external = checker() if callable(checker) else None
+            if is_external is not False:
+                skipped[0] = True
+                return
+            self._mark_adb_busy(2.5)
+            with _batch_tx(self.adb):
+                set_source_fn = getattr(self.adb, "set_input_source", None)
+                if callable(set_source_fn):
+                    set_source_fn(int(val), check=True)
+                else:
+                    self.adb.shell("am force-stop com.xiaomi.mitv.tvplayer", check=True)
+                    self.adb.shell(
+                        f"am start -a com.xiaomi.mitv.tvplayer.EXTSRC_PLAY -n com.xiaomi.mitv.tvplayer/.ExternalSourceActivity --ei input {val} -f 0x10000000",
+                        check=True,
+                    )
+                self.adb.refresh_pq(check=True)
+
+        def success():
+            if skipped[0]:
+                return
+            self.log(m)
+            self.current_vals[k] = val
+            self._optimistic_highlight(k, val)
+            self.source_var_text = self._source_names.get(val, f"未知 ({val})")
+            self.source_label.setText(self.source_var_text)
+            self._start_source_polling()
+            refresh_pages = getattr(self, "_refresh_pages", None)
+            if callable(refresh_pages):
+                refresh_pages(("picturePage", "gamePage"), delay_ms=800, force=True)
+
+        def failure():
+            if skipped[0]:
+                return
             self._restore_control_state(k, previous)
 
         self._run_adb_action(m.split(":", 1)[0], operation, success, failure)

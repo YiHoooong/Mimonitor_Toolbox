@@ -989,15 +989,6 @@ def format_memc_condition_dialog(report, target_value):
 def get_guardian_apk_path():
     return bundled_resource_path("assets", "adb_guardian", GUARDIAN_APK_NAME) or os.path.join(get_app_base_dir(), "assets", "adb_guardian", GUARDIAN_APK_NAME)
 
-def _guardian_accessibility_aliases(package):
-    """同一个组件在设备上可能以短形式（pkg/.Class）或全形式（pkg/pkg.Class）存在。
-
-    实测旧包在 ``enabled_accessibility_services`` 里同时留了这两种写法，所以清理
-    时要按包名整体过滤，不能只删一条。
-    """
-    return (f"{package}/.{GUARDIAN_ACCESSIBILITY_CLASS}",
-            f"{package}/{package}.{GUARDIAN_ACCESSIBILITY_CLASS}")
-
 def strip_guardian_package_from_accessibility(services, package):
     """从 accessibility 列表里剔除某个包的条目，返回 ``(新列表, 是否发生变化)``。"""
     if not services or services == "null":

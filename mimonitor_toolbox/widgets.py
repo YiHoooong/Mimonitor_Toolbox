@@ -21,13 +21,10 @@ from PyQt6.QtCore import (
 from PyQt6.QtGui import (
     QColor,
     QCursor,
-    QDrag,
     QFont,
-    QFontMetrics,
     QIcon,
     QPainter,
     QPen,
-    QPixmap,
 )
 from PyQt6.QtWidgets import (
     QAbstractItemView,
@@ -43,7 +40,6 @@ from PyQt6.QtWidgets import (
     QLabel,
     QListWidget,
     QScrollArea,
-    QSizePolicy,
     QVBoxLayout,
     QWidget,
 )
@@ -89,7 +85,7 @@ from .core import (
     CONNECTION_MODE_LABELS,
     normalize_connection_mode,
 )
-from .network_scan import adapter_matches_device_rule, select_scan_networks
+from .network_scan import select_scan_networks
 from .windows import user32
 
 

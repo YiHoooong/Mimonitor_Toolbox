@@ -421,7 +421,8 @@ private struct MenuBarPanelRow: View {
                 MenuBarPopupPicker(
                     options: display.options,
                     selectedValue: state.menuBarValue(for: entry.id) ?? -1,
-                    disabledValues: display.disabled
+                    disabledValues: display.disabled,
+                    allowReselect: entry.id == "source"
                 ) { value in
                     state.applyMenuBarOption(entry.id, value: value)
                 }
@@ -475,6 +476,7 @@ private struct MenuBarPopupPicker: NSViewRepresentable {
     let options: [Option]
     let selectedValue: Int
     let disabledValues: Set<Int>
+    var allowReselect: Bool = false
     let onSelect: (Int) -> Void
 
     func makeCoordinator() -> Coordinator { Coordinator(self) }
@@ -525,7 +527,7 @@ private struct MenuBarPopupPicker: NSViewRepresentable {
             let index = sender.indexOfSelectedItem
             guard index >= 0, index < parent.options.count else { return }
             let value = parent.options[index].value
-            guard value != parent.selectedValue else { return }
+            guard parent.allowReselect || value != parent.selectedValue else { return }
             parent.onSelect(value)
         }
     }

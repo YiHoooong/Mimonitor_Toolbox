@@ -71,7 +71,6 @@ from .network_scan import (
 from .presets import (
     PICTURE_PRESET_JNI_KEYS,
     PICTURE_PRESET_SETTINGS_KEYS,
-    freesync_is_on,
     freesync_jni_key,
 )
 from .widgets import InstallProgressDialog, OverlayResizeFilter
@@ -677,10 +676,6 @@ class DeviceFeaturesMixin:
                 self.resume_reconnect_finished.emit(generation, attempt, ok, detail)
 
         async_run(do)
-
-    def _warm_daemon_sync(self, reason="连接"):
-        """在 Hybrid Daemon 模式下预热设备常驻服务，失败时自动回退 ADB。"""
-        return _warm_daemon_for_adb(self.adb, getattr(self, "log", None), reason=reason)
 
     def _warm_daemon_async(self, reason="切换"):
         """异步预热常驻 Daemon（供主线程回调后调用）。"""

@@ -2206,6 +2206,29 @@ final class AdbClient {
         }
     }
 
+    /// 从 dumpsys window 焦点输出判断当前前台是否正显示外部信号源画面。
+    /// - Returns: `true` 表示当前前台为 ExternalSourceActivity，`false` 表示当前在其它应用（如内置视频 App/桌面），`nil` 表示无法判定。
+    static func parseIsDisplayingExternalSource(_ output: String) -> Bool? {
+        let trimmed = output.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty || hasAdbDisconnectMarker(trimmed) {
+            return nil
+        }
+        let focusLines = trimmed
+            .components(separatedBy: .newlines)
+            .filter { $0.contains("mCurrentFocus") || $0.contains("mFocusedApp") }
+        guard !focusLines.isEmpty else { return nil }
+        for line in focusLines where line.contains("com.xiaomi.mitv.tvplayer") && line.contains("ExternalSourceActivity") {
+            return true
+        }
+        return false
+    }
+
+    /// 按需查询显示器当前前台是否正处于外部信号源画面。
+    func isDisplayingExternalSource() -> Bool? {
+        let out = shell("dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4")
+        return Self.parseIsDisplayingExternalSource(out)
+    }
+
     private func jniBatchCommand(keys: [String]) -> String? {
         let safeKeys = keys.filter { !$0.isEmpty && $0.allSatisfy { $0.isLetter || $0.isNumber || $0 == "_" } }
         guard !safeKeys.isEmpty else { return nil }

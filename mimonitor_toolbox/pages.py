@@ -4,22 +4,13 @@
 页面刷新槽函数。这里仅创建控件、布局和信号连接，不拥有设备生命周期。
 """
 
-import os
-import sys
-import time
-
 from PyQt6.QtCore import QSize, QTime, Qt, QTimer
-from PyQt6.QtGui import QColor, QFontMetrics, QIcon
+from PyQt6.QtGui import QColor, QFontMetrics
 from PyQt6.QtWidgets import (
-    QAbstractItemView,
-    QApplication,
-    QFileDialog,
     QFrame,
     QGraphicsOpacityEffect,
     QGridLayout,
     QHBoxLayout,
-    QLabel,
-    QListWidget,
     QListWidgetItem,
     QPlainTextEdit,
     QSizePolicy,
@@ -40,12 +31,10 @@ from qfluentwidgets import (
     PushButton,
     ScrollArea,
     SimpleCardWidget,
-    Slider,
     SubtitleLabel,
     SwitchButton,
     TitleLabel,
     ToggleButton,
-    TransparentToolButton,
 )
 
 from .core import (
@@ -56,7 +45,6 @@ from .core import (
     MEMC_SETTINGS_KEY,
     SOUND_OUTPUT_OPTIONS,
     SOUND_OUTPUT_SETTINGS_KEY,
-    bundled_resource_path,
     format_connection_mode_label,
     load_settings,
     normalize_connection_mode,
