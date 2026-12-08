@@ -491,21 +491,27 @@ class TraySliderCard(RoundMenu):
     def mouseMoveEvent(self, event):
         """指针离开本行、又还没落到卡片上时，**不要立刻收起**。
 
-        基类（``RoundMenu.mouseMoveEvent``）的判定是「在父菜单里、但不在本行、
-        也不在卡片上就收」。可从菜单移到卡片**必然**要穿过这么一段（行外那几
-        像素 + 定位留的 5px 间隙），于是浮条会在穿越的瞬间闪没、约 400ms 后又
-        弹回来 —— 就是「鼠标放上去会抖」。这里给一小段宽限：落到卡片上、或指针
-        回到本行，就取消；真的移到别的行上才收。
+        指针落在卡片、本行或父菜单行间缝隙时保持当前浮条；真正移到父菜单的
+        其它行时立刻收起并接力触发目标子菜单；移到菜单外则走宽限定时器。
         """
         pos = event.globalPosition().toPoint()
-        if self._point_on_card(pos) or self._point_on_own_row(pos):
+        if self._point_on_card(pos) or self._point_on_own_row(pos) or _is_on_parent_gap(self, pos):
             self._hide_timer.stop()
+            return
+        hovered = _hovered_parent_item(self, pos)
+        if hovered is not None and hovered is not self.menuItem and self.parentMenu is not None:
+            self._hide_timer.stop()
+            parent = self.parentMenu
+            parent.view.clearSelection()
+            self._hideMenu(False)
+            if isinstance(hovered.data(Qt.ItemDataRole.UserRole), RoundMenu):
+                parent._showSubMenu(hovered)
             return
         self._hide_timer.start()
 
     def _hide_after_grace(self):
         pos = QCursor.pos()
-        if self._point_on_card(pos) or self._point_on_own_row(pos):
+        if self._point_on_card(pos) or self._point_on_own_row(pos) or _is_on_parent_gap(self, pos):
             return
         self._hideMenu(False)
 
@@ -553,8 +559,28 @@ class TraySliderCard(RoundMenu):
         """)
 
 
+def _hovered_parent_item(menu, global_pos):
+    """返回指针在父菜单列表视口中命中的条目；落在缝隙/边距或菜单外时返回 None。"""
+    parent = getattr(menu, "parentMenu", None)
+    if parent is None:
+        return None
+    view = parent.view
+    local = view.viewport().mapFromGlobal(global_pos)
+    if not view.viewport().rect().contains(local):
+        return None
+    return view.itemAt(local)
+
+
+def _is_on_parent_gap(menu, global_pos):
+    """指针落在父菜单几何区域内、但未命中任何具体菜单项（即行间缝隙/阴影边距）。"""
+    parent = getattr(menu, "parentMenu", None)
+    if parent is None or not parent.geometry().contains(global_pos):
+        return False
+    return _hovered_parent_item(menu, global_pos) is None
+
+
 class TrayOptionMenu(CheckableMenu):
-    """取值型条目的勾选子菜单。行为与原先一致，只强制无弹出动画。
+    """取值型条目的勾选子菜单。强制无弹出动画，并在指针落到行间缝隙时保留当前子菜单。
 
     库里 ``exec`` 的 ``ani`` 形参没被真正使用，必须传 ``aniType=NONE`` 才
     不播 ``DROP_DOWN`` 那套自上而下擦入 + ``setMask`` 的动画。
@@ -563,22 +589,50 @@ class TrayOptionMenu(CheckableMenu):
     def exec(self, pos, ani=True, aniType=MenuAnimationType.DROP_DOWN):
         return super().exec(pos, aniType=MenuAnimationType.NONE)
 
+    def mouseMoveEvent(self, event):
+        if not self.isSubMenu or self.parentMenu is None:
+            return
+        pos = event.globalPosition().toPoint()
+        if self.geometry().contains(pos) or not self.parentMenu.geometry().contains(pos):
+            return
+        hovered = _hovered_parent_item(self, pos)
+        if hovered is None or hovered is self.menuItem:
+            return
+        parent = self.parentMenu
+        parent.view.clearSelection()
+        self._hideMenu(False)
+        if isinstance(hovered.data(Qt.ItemDataRole.UserRole), RoundMenu):
+            parent._showSubMenu(hovered)
+
 
 class TrayMenu(SystemTrayMenu):
-    """托盘右键主菜单。相对 ``SystemTrayMenu`` 只加一处：点到数值型条目时
-    也把它的浮条展开。
+    """托盘右键主菜单。
 
-    库的 ``RoundMenu._onItemClicked`` 对子菜单行是直接 return 的（它取的
-    ``item.data(UserRole)`` 是 RoundMenu 而不是 QAction，`action not in
-    self._actions` 就返回了），所以子菜单历来只靠悬停打开、点击什么都不做。
-    这里补上点击入口，**并且不能走 ``super()``** —— 普通条目的点击路径会
-    ``_closeParentMenu()``，那样菜单连同浮条一起没了。
+    相对 ``SystemTrayMenu`` 做两处交互改进：
+    1. 子菜单悬停延迟从库默认的 400ms 降到 120ms，减少展开迟滞感。
+    2. 补上点击大项直接展开子菜单的入口（滑块浮条与勾选子菜单都支持），
+       且不能走 ``super()`` 以免误关闭父菜单。
     """
+
+    SUBMENU_HOVER_DELAY_MS = 120
+
+    def __init__(self, title="", parent=None):
+        super().__init__(title=title, parent=parent)
+        self.timer.setInterval(self.SUBMENU_HOVER_DELAY_MS)
+
+    def _open_submenu_item(self, item):
+        self.timer.stop()
+        self.lastHoverItem = item
+        self.lastHoverSubMenuItem = item
+        self._onShowMenuTimeOut()
 
     def _onItemClicked(self, item):
         menu = item.data(Qt.ItemDataRole.UserRole)
         if isinstance(menu, TraySliderCard):
             menu.show_by_click()
+            return
+        if isinstance(menu, RoundMenu):
+            self._open_submenu_item(item)
             return
         super()._onItemClicked(item)
 
