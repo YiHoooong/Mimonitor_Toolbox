@@ -10,6 +10,23 @@ enum ConnectionStatus: Equatable {
     case scanning
 }
 
+struct MediaCommitGeneration {
+    private(set) var value: UInt64 = 0
+
+    mutating func begin() -> UInt64 {
+        value &+= 1
+        return value
+    }
+
+    mutating func invalidate() {
+        value &+= 1
+    }
+
+    func isCurrent(_ token: UInt64) -> Bool {
+        value == token
+    }
+}
+
 // MARK: - ADB 保活守护（AdbGuardian）
 
 fileprivate enum Guardian {
@@ -533,7 +550,7 @@ final class AppState: ObservableObject {
         mediaVolumeExternalWriteEpoch &+= 1
         mediaBrightnessFastInFlight = false
         mediaBrightnessCommitInFlight = false
-        mediaBrightnessCommitGeneration &+= 1
+        mediaBrightnessCommitGeneration.invalidate()
         mediaVolumeCommitInFlight = false
         mediaBrightnessPreview = nil
         mediaBrightnessHardware = nil
@@ -557,7 +574,7 @@ final class AppState: ObservableObject {
         mediaBrightnessIdleWork?.cancel()
         mediaBrightnessIdleWork = nil
         mediaBrightnessFastGeneration &+= 1
-        mediaBrightnessCommitGeneration &+= 1
+        mediaBrightnessCommitGeneration.invalidate()
         mediaBrightnessExternalWriteEpoch &+= 1
         mediaBrightnessFastInFlight = false
         mediaBrightnessCommitInFlight = false
@@ -1803,7 +1820,7 @@ final class AppState: ObservableObject {
             // 滑块/菜单/自定义热键是权威写入；正在跑的按键快速路径不能再用旧 target 回写。
             if jniRampFrom == nil {
                 mediaBrightnessCommitInFlight = false
-                mediaBrightnessCommitGeneration &+= 1
+                mediaBrightnessCommitGeneration.invalidate()
                 mediaBrightnessExternalWriteEpoch &+= 1
             }
             mediaBrightnessPreview = value
@@ -3723,7 +3740,7 @@ final class AppState: ObservableObject {
     private var mediaBrightnessCommit: DispatchWorkItem?
     /// 是否有一次下发正在跑（设备队列里跑渐变 + 等完成信号，约 0.4s）
     private var mediaBrightnessCommitInFlight = false
-    private var mediaBrightnessCommitGeneration: UInt64 = 0
+    private var mediaBrightnessCommitGeneration = MediaCommitGeneration()
     /// Daemon 快速跟随：同一时间最多一个 JNI 写在途，新按键只覆盖最新目标。
     private var mediaBrightnessFastInFlight = false
     /// 每次按键自增，用来让已经排队的旧 settings 落盘失效。
@@ -3820,14 +3837,13 @@ final class AppState: ObservableObject {
         guard let value = mediaBrightnessPreview, mediaBrightnessHardware != value else { return }
         // 从「已下发到硬件的值」出发做渐变；首次没有记录时以设备当前值为起点。
         let from = mediaBrightnessHardware ?? intValue("picture_backlight", default: value)
-        let commitGeneration = mediaBrightnessCommitGeneration
-        mediaBrightnessCommitGeneration &+= 1
+        let commitGeneration = mediaBrightnessCommitGeneration.begin()
         mediaBrightnessCommitInFlight = true
         setPictureSlider(title: "背光", value: value, jniKey: "g_disp__disp_back_light",
                          settingsKeys: ["picture_backlight", "xiaomi_picture_backlight"],
                          syncItem: "backlight", jniRampFrom: from) { [weak self] in
             guard let self else { return }
-            guard self.mediaBrightnessCommitGeneration == commitGeneration else { return }
+            guard self.mediaBrightnessCommitGeneration.isCurrent(commitGeneration) else { return }
             self.mediaBrightnessCommitInFlight = false
             // 如果切换到 Daemon 模式时还有旧提交在跑，等它结束后立即接上快速路径。
             if self.adb.isDaemonChannelReady {
@@ -4336,11 +4352,24 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 多屏焦点门：只有鼠标在目标显示器上才拦截亮度键；找不到目标显示器时不过滤。
+    /// 多屏焦点门：配置了目标名时，只有目标屏存在且鼠标位于其上才拦截亮度键。
     func shouldHandleMediaBrightnessForFocus() -> Bool {
-        guard mediaBrightnessFocusOnly else { return true }
-        guard let target = targetMonitorDisplayID else { return true }
-        return focusedDisplayID() == target
+        AppState.shouldHandleBrightnessFocus(
+            focusOnly: mediaBrightnessFocusOnly,
+            configuredName: mediaBrightnessDisplayName,
+            targetDisplayID: targetMonitorDisplayID,
+            focusedDisplayID: focusedDisplayID()
+        )
+    }
+
+    static func shouldHandleBrightnessFocus(focusOnly: Bool,
+                                            configuredName: String,
+                                            targetDisplayID: CGDirectDisplayID?,
+                                            focusedDisplayID: CGDirectDisplayID?) -> Bool {
+        guard focusOnly else { return true }
+        guard !configuredName.trimmingCharacters(in: .whitespaces).isEmpty else { return true }
+        guard let targetDisplayID else { return false }
+        return focusedDisplayID == targetDisplayID
     }
 
     /// 菜单栏面板里的滑块松手：直接设到指定值（而不是加减一个步长）。
