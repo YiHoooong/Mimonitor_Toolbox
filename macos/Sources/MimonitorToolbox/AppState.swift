@@ -993,10 +993,6 @@ final class AppState: ObservableObject {
         connectionQueue.async(execute: work)
     }
 
-    private func setValue(_ key: String, _ value: String) {
-        DispatchQueue.main.async { self.currentValues[key] = value }
-    }
-
     // MARK: - 连接 / 扫描
 
     /// 启动时自动连接上次设备；没记录就扫描内网（对应原版 _auto_connect_on_startup）。
@@ -2407,9 +2403,32 @@ final class AppState: ObservableObject {
 
     // MARK: - 信号源
 
-    func setSource(_ value: Int) {
+    func setSource(_ value: Int, skipIfAlreadyDisplayed: Bool = false) {
         guard isConnected else { return log("未连接") }
         let name = RegisterMap.sourceNames[value] ?? "未知"
+        let isSameSource = skipIfAlreadyDisplayed
+            && intValue("mitv.tvplayer.hdmi.last.source", default: -1) == value
+        if isSameSource {
+            runBackground {
+                guard self.adb.isDisplayingExternalSource() == false else { return }
+                do {
+                    try self.adb.batchWrites(check: true) {
+                        try self.adb.setInputSource(value)
+                        self.adb.refreshPq()
+                    }
+                    DispatchQueue.main.async {
+                        self.currentValues["mitv.tvplayer.hdmi.last.source"] = String(value)
+                        self.activeSource = name
+                        self.log("信号源: \(name)")
+                    }
+                } catch {
+                    DispatchQueue.main.async {
+                        self.log("切换信号源失败: \(error.localizedDescription)")
+                    }
+                }
+            }
+            return
+        }
         currentValues["mitv.tvplayer.hdmi.last.source"] = String(value)
         activeSource = name
         log("信号源: \(name)")
@@ -3383,7 +3402,7 @@ final class AppState: ObservableObject {
         case "dynamic_definition":  setDynamicDefinition(value)
         case "memc":                setMemc(value)
         case "hdr_tone_mapping":    setHdrToneMapping(value)
-        case "source":              setSource(value)
+        case "source":              setSource(value, skipIfAlreadyDisplayed: true)
         case "sound_output":        setSoundOutput(value)
         case "freesync":            setFreesync(value == 1)
         case "light_sensor":        setLightSensor(value == 1)

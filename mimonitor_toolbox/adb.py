@@ -1682,6 +1682,38 @@ class Adb:
             return ""
         return self._adb_set_input_source(target, check=check)
 
+    @staticmethod
+    def parse_is_displaying_external_source(output):
+        """从 dumpsys window 焦点输出判断当前前台是否正显示外部信号源画面。
+
+        返回:
+            True: 确认当前前台为 ExternalSourceActivity（HDMI/DP/USB-C 画面）
+            False: 确认当前前台为其它应用（如内置视频 App / 桌面）
+            None: 无法判定（输出为空、断连或未包含焦点行）
+        """
+        text = str(output or "")
+        if not text.strip() or adb_text_has_disconnected_marker(text):
+            return None
+        focus_lines = [
+            line for line in text.splitlines()
+            if "mCurrentFocus" in line or "mFocusedApp" in line
+        ]
+        if not focus_lines:
+            return None
+        for line in focus_lines:
+            if "com.xiaomi.mitv.tvplayer" in line and "ExternalSourceActivity" in line:
+                return True
+        return False
+
+    def is_displaying_external_source(self, timeout=2.0):
+        """按需查询显示器当前前台是否正处于外部信号源画面。"""
+        out = self.shell(
+            "dumpsys window 2>/dev/null | grep -E 'mCurrentFocus|mFocusedApp' | head -n 4",
+            timeout=timeout,
+            check=False,
+        )
+        return self.parse_is_displaying_external_source(out)
+
     def _adb_media_volume(self, check=False):
         """读取显示器媒体音量（0~100）。优先走 AudioService getStreamVolumeForMute。"""
         out = self.shell(

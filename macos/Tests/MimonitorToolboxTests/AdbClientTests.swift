@@ -337,4 +337,29 @@ final class AdbClientTests: XCTestCase {
         XCTAssertEqual(RegisterMap.classifyWatchedKeyPages("atmosphere_light_color_value"), ["light"])
         XCTAssertEqual(RegisterMap.classifyWatchedKeyPages("unrelated_key"), [])
     }
+
+    func testParseIsDisplayingExternalSource() {
+        XCTAssertEqual(
+            AdbClient.parseIsDisplayingExternalSource(
+                "  mCurrentFocus=Window{1a2b3c u0 com.xiaomi.mitv.tvplayer/com.xiaomi.mitv.tvplayer.ExternalSourceActivity}\n"
+            ),
+            true
+        )
+        XCTAssertEqual(
+            AdbClient.parseIsDisplayingExternalSource(
+                "  mCurrentFocus=Window{1a2b3c u0 StatusBar}\n"
+                    + "  mFocusedApp=AppWindowToken{4d5e6f ActivityRecord{com.xiaomi.mitv.tvplayer/.ExternalSourceActivity}}\n"
+            ),
+            true
+        )
+        XCTAssertEqual(
+            AdbClient.parseIsDisplayingExternalSource(
+                "  mCurrentFocus=Window{9a8b7c u0 com.ktcp.tvvideo/com.ktcp.video.activity.HomeActivity}\n"
+                    + "  mFocusedApp=AppWindowToken{112233 ActivityRecord{com.ktcp.tvvideo/.activity.HomeActivity}}\n"
+            ),
+            false
+        )
+        XCTAssertNil(AdbClient.parseIsDisplayingExternalSource(""))
+        XCTAssertNil(AdbClient.parseIsDisplayingExternalSource("error: device offline"))
+    }
 }
