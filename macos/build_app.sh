@@ -37,7 +37,6 @@ CONTENTS="$APP_DIR/Contents"
 MACOS_DIR="$CONTENTS/MacOS"
 RES_DIR="$CONTENTS/Resources"
 REPO_ROOT="$(cd .. && pwd)"
-BUILD_REVISION="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo unknown)"
 
 PLATFORM_TOOLS_URL="https://dl.google.com/android/repository/platform-tools-latest-darwin.zip"
 
@@ -210,8 +209,6 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
-/usr/libexec/PlistBuddy -c "Add :MimonitorBuildRevision string $BUILD_REVISION" "$CONTENTS/Info.plist"
-
 echo "==> 5/6 签名..."
 # 去掉浏览器下载带来的隔离属性，否则内嵌的 adb 会被 Gatekeeper 拦下
 xattr -cr "$APP_DIR" 2>/dev/null || true

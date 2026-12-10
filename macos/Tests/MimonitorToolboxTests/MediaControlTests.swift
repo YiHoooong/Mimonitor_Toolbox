@@ -1,3 +1,4 @@
+#if canImport(Cocoa)
 import XCTest
 @testable import MimonitorToolbox
 
@@ -67,3 +68,4 @@ final class MediaControlTests: XCTestCase {
         ))
     }
 }
+#endif

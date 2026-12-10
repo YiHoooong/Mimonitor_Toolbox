@@ -66,13 +66,17 @@ enum AudioOutputMonitor {
         cacheLock.lock()
         refreshGeneration &+= 1
         let generation = refreshGeneration
-        removeDeviceListener()
+        let previousDeviceID = deviceListenerInstalled ? cachedDeviceID : nil
+        deviceListenerInstalled = false
         cachedDeviceID = nil
         cachedOutputName = nil
         cachedAt = .distantPast
         recheckWork.forEach { $0.cancel() }
         recheckWork.removeAll()
         cacheLock.unlock()
+        if let previousDeviceID {
+            removeDeviceNameListener(deviceID: previousDeviceID)
+        }
         _ = refreshCachedOutputName(reason: reason)
         scheduleRecheck(generation: generation)
     }
@@ -93,16 +97,25 @@ enum AudioOutputMonitor {
     private static func updateCache(_ snapshot: OutputSnapshot?) {
         cacheLock.lock()
         let previousDeviceID = cachedDeviceID
-        if previousDeviceID != snapshot?.deviceID || !deviceListenerInstalled {
-            removeDeviceListener()
-            cachedDeviceID = snapshot?.deviceID
+        let previousListenerInstalled = deviceListenerInstalled
+        let shouldRebind = previousDeviceID != snapshot?.deviceID || !previousListenerInstalled
+        if shouldRebind {
             deviceListenerInstalled = false
-            if let deviceID = snapshot?.deviceID {
-                deviceListenerInstalled = addDeviceNameListener(deviceID: deviceID)
-            }
+            cachedDeviceID = snapshot?.deviceID
         }
         cachedOutputName = snapshot?.name
         cachedAt = Date()
+        cacheLock.unlock()
+        guard shouldRebind else { return }
+        if previousListenerInstalled, let previousDeviceID {
+            removeDeviceNameListener(deviceID: previousDeviceID)
+        }
+        guard let deviceID = snapshot?.deviceID else { return }
+        let installed = addDeviceNameListener(deviceID: deviceID)
+        cacheLock.lock()
+        if cachedDeviceID == deviceID {
+            deviceListenerInstalled = installed
+        }
         cacheLock.unlock()
     }
 
@@ -116,8 +129,7 @@ enum AudioOutputMonitor {
         ) == noErr
     }
 
-    private static func removeDeviceListener() {
-        guard deviceListenerInstalled, let deviceID = cachedDeviceID else { return }
+    private static func removeDeviceNameListener(deviceID: AudioDeviceID) {
         var address = AudioObjectPropertyAddress(
             mSelector: kAudioObjectPropertyName,
             mScope: kAudioObjectPropertyScopeGlobal,
@@ -125,7 +137,6 @@ enum AudioOutputMonitor {
         AudioObjectRemovePropertyListenerBlock(
             deviceID, &address, DispatchQueue.main, deviceNameListener
         )
-        deviceListenerInstalled = false
     }
 
     private static func currentRefreshGeneration() -> UInt64 {

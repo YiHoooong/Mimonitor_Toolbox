@@ -387,6 +387,8 @@ final class AppState: ObservableObject {
     private var terminateObserver: NSObjectProtocol?
     private var displayLifecycleObservers: [NSObjectProtocol] = []
     private var displayRecoveryWork: DispatchWorkItem?
+    private var lastDisplayIDs: Set<CGDirectDisplayID> = []
+    private var hasDisplaySnapshot = false
     private var sourcePollArmed = false
     private var monitorChecking = false
     private var monitorTick = 0
@@ -417,8 +419,7 @@ final class AppState: ObservableObject {
             selectedDevice = ipInput
         }
         startPresetFeatures()
-        let buildRevision = Bundle.main.object(forInfoDictionaryKey: "MimonitorBuildRevision") as? String ?? "source"
-        log("系统就绪，等待连接...（连接模式：\(connectionMode.shortLabel) · build=\(buildRevision) · macOS \(ProcessInfo.processInfo.operatingSystemVersionString)）")
+        log("系统就绪，等待连接...（连接模式：\(connectionMode.shortLabel)）")
         if FileManager.default.isExecutableFile(atPath: adb.adbPath) {
             log("ADB: \(adb.adbPath)")
         } else {
@@ -449,9 +450,9 @@ final class AppState: ObservableObject {
         hotkeyManager.shouldHandleMediaKey = { [weak self] keyType in
             guard let self else { return false }
             // 不能处理时交给系统：断开/预设期间如果还吞掉事件，用户会得到“按键没反应”。
-            let allowed = self.shouldHandleMediaKey(keyType)
-            self.logMediaKeyDecision(keyType: keyType, allowed: allowed)
-            return allowed
+            let decision = self.mediaKeyDecision(for: keyType)
+            self.logMediaKeyDecision(keyType: keyType, decision: decision)
+            return decision.allowed
         }
         hotkeyManager.onTapDisabled = { [weak self] in
             self?.log("快捷键诊断: 事件监听被系统禁用，已尝试恢复 · \(self?.hotkeyManager.diagnosticStatus ?? "")")
@@ -531,6 +532,10 @@ final class AppState: ObservableObject {
         mediaVolumeExternalWriteEpoch &+= 1
         mediaVolumeReadGeneration &+= 1
         mediaBrightnessFastInFlight = false
+        mediaBrightnessCommitInFlight = false
+        mediaBrightnessCommitGeneration.invalidate()
+        mediaVolumeCommitInFlight = false
+        mediaMuteQueryGeneration &+= 1
         mediaBrightnessPreview = nil
         mediaBrightnessHardware = nil
         HUDWindow.shared.endCountdown()
@@ -583,6 +588,8 @@ final class AppState: ObservableObject {
     }
 
     private func startObservingDisplayLifecycle() {
+        lastDisplayIDs = currentDisplayIDs()
+        hasDisplaySnapshot = true
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         let notifications: [(NotificationCenter, Notification.Name)] = [
             (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
@@ -592,9 +599,28 @@ final class AppState: ObservableObject {
         ]
         displayLifecycleObservers = notifications.map { center, name in
             center.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
-                self?.scheduleDisplayRecovery(reason: name.rawValue)
+                self?.handleDisplayLifecycleNotification(name)
             }
         }
+    }
+
+    private func currentDisplayIDs() -> Set<CGDirectDisplayID> {
+        Set(NSScreen.screens.compactMap { screen in
+            (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)
+                .map { CGDirectDisplayID($0.uint32Value) }
+        })
+    }
+
+    private func handleDisplayLifecycleNotification(_ name: Notification.Name) {
+        guard !shuttingDown else { return }
+        let displayIDs = currentDisplayIDs()
+        if name == NSApplication.didChangeScreenParametersNotification,
+           hasDisplaySnapshot, displayIDs == lastDisplayIDs {
+            return
+        }
+        lastDisplayIDs = displayIDs
+        hasDisplaySnapshot = true
+        scheduleDisplayRecovery(reason: name.rawValue)
     }
 
     private func scheduleDisplayRecovery(reason: String) {
@@ -602,6 +628,7 @@ final class AppState: ObservableObject {
         displayRecoveryWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self, !self.shuttingDown else { return }
+            self.displayRecoveryWork = nil
             self.resetMediaControlState(invalidatePages: false)
             let started = self.hotkeyManager.restart()
             AudioOutputMonitor.invalidateCache(reason: "display-recovery")
@@ -3760,6 +3787,7 @@ final class AppState: ObservableObject {
     /// 是否有一次下发正在跑（设备队列里跑渐变 + 等完成信号，约 0.4s）
     private var mediaBrightnessCommitInFlight = false
     private var mediaBrightnessCommitGeneration = MediaCommitGeneration()
+    private var didLogMissingBrightnessTarget = false
     /// Daemon 快速跟随：同一时间最多一个 JNI 写在途，新按键只覆盖最新目标。
     private var mediaBrightnessFastInFlight = false
     /// 每次按键自增，用来让已经排队的旧 settings 落盘失效。
@@ -4040,6 +4068,7 @@ final class AppState: ObservableObject {
     }
 
     private struct MediaKeyDecision {
+        let allowed: Bool
         let reason: String
         let detail: String
 
@@ -4050,56 +4079,45 @@ final class AppState: ObservableObject {
 
     private func mediaKeyDecision(for keyType: Int32) -> MediaKeyDecision {
         guard isConnected else {
-            return MediaKeyDecision(reason: "disconnected", detail: "connection=\(connectionStatus)")
+            return MediaKeyDecision(allowed: false, reason: "disconnected", detail: "connection=\(connectionStatus)")
         }
         if isPresetBusy {
-            return MediaKeyDecision(reason: "preset-busy", detail: "operation=\(presetOperationText)")
+            return MediaKeyDecision(allowed: false, reason: "preset-busy", detail: "operation=\(presetOperationText)")
         }
         if presetConfiguration.applicationIncomplete {
-            return MediaKeyDecision(reason: "preset-incomplete", detail: "preset=\(activePresetName)")
+            return MediaKeyDecision(allowed: false, reason: "preset-incomplete", detail: "preset=\(activePresetName)")
         }
         if HotkeyManager.isBrightnessKeyType(keyType) {
-            guard shouldHandleMediaBrightnessForFocus() else {
-                return MediaKeyDecision(reason: "brightness-focus",
-                                        detail: "focus=\(focusedDisplayID() ?? 0) target=\(targetMonitorDisplayID ?? 0)")
-            }
-            return MediaKeyDecision(reason: "allowed", detail: "channel=brightness")
+            let allowed = shouldHandleMediaBrightnessForFocus()
+            let detail = allowed
+                ? "channel=brightness"
+                : "focus=\(focusedDisplayID() ?? 0) target=\(targetMonitorDisplayID ?? 0)"
+            return MediaKeyDecision(allowed: allowed,
+                                    reason: allowed ? "allowed" : "brightness-focus",
+                                    detail: detail)
         }
         if HotkeyManager.isVolumeKeyType(keyType) {
             guard mediaVolumeKeysEnabled else {
-                return MediaKeyDecision(reason: "volume-disabled", detail: "keys=false")
+                return MediaKeyDecision(allowed: false, reason: "volume-disabled", detail: "keys=false")
             }
             guard mediaVolumeOutputGateEnabled else {
-                return MediaKeyDecision(reason: "allowed", detail: "channel=volume gate=off")
+                return MediaKeyDecision(allowed: true, reason: "allowed", detail: "channel=volume gate=off")
             }
-            let cached = AudioOutputMonitor.diagnosticStatus
-            let live = AudioOutputMonitor.defaultOutputDeviceName() ?? "nil"
-            let allowed = AudioOutputMonitor.defaultOutputMatches(configuredName: mediaVolumeOutputName)
+            let allowed = shouldHandleNativeVolume()
             return MediaKeyDecision(
+                allowed: allowed,
                 reason: allowed ? "allowed" : "audio-output-mismatch",
-                detail: "configured=\"\(mediaVolumeOutputName)\" live=\"\(live)\" \(cached)")
+                detail: "configured=\"\(mediaVolumeOutputName)\" \(AudioOutputMonitor.diagnosticStatus)")
         }
-        return MediaKeyDecision(reason: "unhandled-key-type", detail: "keyType=\(keyType)")
-    }
-
-    private func shouldHandleMediaKey(_ keyType: Int32) -> Bool {
-        guard isConnected, !isPresetBusy, !presetConfiguration.applicationIncomplete else { return false }
-        if HotkeyManager.isBrightnessKeyType(keyType) {
-            return shouldHandleMediaBrightnessForFocus()
-        }
-        if HotkeyManager.isVolumeKeyType(keyType) {
-            return shouldHandleNativeVolume()
-        }
-        return false
+        return MediaKeyDecision(allowed: false, reason: "unhandled-key-type", detail: "keyType=\(keyType)")
     }
 
     private var lastMediaKeyDecisionSignature = ""
     private var lastMediaKeyDecisionAt = Date.distantPast
     private var lastKeyEventLogAt = Date.distantPast
 
-    private func logMediaKeyDecision(keyType: Int32, allowed: Bool) {
+    private func logMediaKeyDecision(keyType: Int32, decision: MediaKeyDecision) {
         guard hotkeyDebugEnabled else { return }
-        let decision = mediaKeyDecision(for: keyType)
         let signature = "\(keyType):\(decision.rawValue)"
         let now = Date()
         if signature == lastMediaKeyDecisionSignature,
@@ -4108,9 +4126,18 @@ final class AppState: ObservableObject {
         }
         lastMediaKeyDecisionSignature = signature
         lastMediaKeyDecisionAt = now
-        log("媒体键诊断: 类型 \(keyType) \(allowed ? "允许接管" : "交回系统")"
+        log("媒体键诊断: 类型 \(keyType) \(decision.allowed ? "允许接管" : "交回系统")"
             + " · reason=\(decision.reason) \(decision.detail)"
             + " · \(hotkeyManager.diagnosticStatus)")
+        guard HotkeyManager.isVolumeKeyType(keyType) else { return }
+        let configuredName = mediaVolumeOutputName
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            let live = AudioOutputMonitor.defaultOutputDeviceName() ?? "nil"
+            DispatchQueue.main.async {
+                guard let self, self.hotkeyDebugEnabled else { return }
+                self.log("媒体键诊断: 音频实时输出 configured=\"\(configuredName)\" live=\"\(live)\"")
+            }
+        }
     }
 
     private func logMediaKeyEnvironment(_ reason: String) {
@@ -4373,10 +4400,20 @@ final class AppState: ObservableObject {
 
     /// 多屏焦点门：配置了目标名时，只有目标屏存在且鼠标位于其上才拦截亮度键。
     func shouldHandleMediaBrightnessForFocus() -> Bool {
-        AppState.shouldHandleBrightnessFocus(
+        let configuredName = mediaBrightnessDisplayName.trimmingCharacters(in: .whitespaces)
+        let target = targetMonitorDisplayID
+        if mediaBrightnessFocusOnly, !configuredName.isEmpty, target == nil {
+            if !didLogMissingBrightnessTarget {
+                didLogMissingBrightnessTarget = true
+                log("亮度焦点门: 未找到目标显示器 \"\(configuredName)\"，亮度键已交回系统")
+            }
+        } else if target != nil || !mediaBrightnessFocusOnly || configuredName.isEmpty {
+            didLogMissingBrightnessTarget = false
+        }
+        return AppState.shouldHandleBrightnessFocus(
             focusOnly: mediaBrightnessFocusOnly,
-            configuredName: mediaBrightnessDisplayName,
-            targetDisplayID: targetMonitorDisplayID,
+            configuredName: configuredName,
+            targetDisplayID: target,
             focusedDisplayID: focusedDisplayID()
         )
     }
