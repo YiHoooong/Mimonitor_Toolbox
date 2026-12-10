@@ -388,7 +388,6 @@ final class AppState: ObservableObject {
     private var displayLifecycleObservers: [NSObjectProtocol] = []
     private var displayRecoveryWork: DispatchWorkItem?
     private var lastDisplayIDs: Set<CGDirectDisplayID> = []
-    private var hasDisplaySnapshot = false
     private var sourcePollArmed = false
     private var monitorChecking = false
     private var monitorTick = 0
@@ -553,6 +552,7 @@ final class AppState: ObservableObject {
         mediaBrightnessFastGeneration &+= 1
         mediaBrightnessExternalWriteEpoch &+= 1
         mediaVolumeExternalWriteEpoch &+= 1
+        mediaVolumeReadGeneration &+= 1
         mediaBrightnessFastInFlight = false
         mediaBrightnessCommitInFlight = false
         mediaBrightnessCommitGeneration.invalidate()
@@ -589,7 +589,6 @@ final class AppState: ObservableObject {
 
     private func startObservingDisplayLifecycle() {
         lastDisplayIDs = currentDisplayIDs()
-        hasDisplaySnapshot = true
         let workspaceCenter = NSWorkspace.shared.notificationCenter
         let notifications: [(NotificationCenter, Notification.Name)] = [
             (NotificationCenter.default, NSApplication.didChangeScreenParametersNotification),
@@ -615,11 +614,10 @@ final class AppState: ObservableObject {
         guard !shuttingDown else { return }
         let displayIDs = currentDisplayIDs()
         if name == NSApplication.didChangeScreenParametersNotification,
-           hasDisplaySnapshot, displayIDs == lastDisplayIDs {
+           displayIDs == lastDisplayIDs {
             return
         }
         lastDisplayIDs = displayIDs
-        hasDisplaySnapshot = true
         scheduleDisplayRecovery(reason: name.rawValue)
     }
 
@@ -4407,7 +4405,7 @@ final class AppState: ObservableObject {
                 didLogMissingBrightnessTarget = true
                 log("亮度焦点门: 未找到目标显示器 \"\(configuredName)\"，亮度键已交回系统")
             }
-        } else if target != nil || !mediaBrightnessFocusOnly || configuredName.isEmpty {
+        } else {
             didLogMissingBrightnessTarget = false
         }
         return AppState.shouldHandleBrightnessFocus(
