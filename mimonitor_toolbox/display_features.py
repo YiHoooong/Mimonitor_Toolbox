@@ -1020,9 +1020,14 @@ class DisplayFeaturesMixin:
                                    **extra)
 
     def restore_preset_snapshot(self):
-        """退回「无预设」：还原成套预设之前的那套值。"""
+        """退回「无预设」：有快照时还原成套预设之前的值，无快照时直接退出当前预设。"""
         snapshot = load_settings().get("preset_snapshot")
         if not isinstance(snapshot, dict) or not snapshot.get("values"):
+            if self.active_preset_id():
+                update_settings({"active_preset_id": None})
+                self.log("已退出当前预设，切回「无预设」")
+                self._refresh_preset_views()
+                return
             self.log("还没有可退回的状态")
             return
 
@@ -1147,6 +1152,7 @@ class DisplayFeaturesMixin:
             if not values:
                 self.log("没能读到当前设置，预设未创建")
                 return
+            leaving_baseline = not self.active_preset_id()
             presets = load_settings().get("presets") or []
             final_name = unique_name(presets, name)
             created_id = new_id(presets, "preset")
@@ -1156,6 +1162,8 @@ class DisplayFeaturesMixin:
                 "values": values,
                 "options": default_preset_options(),
             })
+            if leaving_baseline:
+                self._store_preset_snapshot(dict(values), final_name)
             update_settings({"presets": presets, "active_preset_id": created_id})
             self.log(f"已新建预设「{final_name}」，共 {len(values)} 项")
             self._refresh_preset_views()

@@ -943,15 +943,17 @@ class PagesMixin:
         has_snapshot = bool(isinstance(snapshot, dict) and snapshot.get("values"))
         caption = "不使用任何预设"
         card = PresetCard(BASELINE_PRESET_ID, "无预设", caption, parent,
-                          apply_enabled=has_snapshot, editable=False,
+                          apply_enabled=has_snapshot or not active, editable=False,
                           active=active, managed=False,
                           **self._tray_card_options(BASELINE_PRESET_ID))
         if has_snapshot:
             source = snapshot.get("source") or "预设"
             card.setToolTip(f"点「应用」退回套用「{source}」之前的状态\n"
                             f"{snapshot.get('at') or ''}")
+        elif not active:
+            card.setToolTip("点「应用」退出当前预设，切回「无预设」")
         else:
-            card.setToolTip("还没有可退回的状态")
+            card.setToolTip("当前未应用任何预设")
         card.apply_requested.connect(lambda _pid: self._preset_restore_baseline())
         card.tray_toggled.connect(self._preset_toggle_tray)
         return card
@@ -1065,16 +1067,21 @@ class PagesMixin:
 
 
     def _sync_memory_toggle_availability(self):
-        """有预设生效时两个「记忆」暂停：开关置灰，并用 tooltip 说明原因。
+        """有预设生效时两个「记忆」暂停：开关置灰、文案追加括号说明并附 tooltip。
 
         不只是"不能点"——要让人知道为什么。预设和记忆本来就在管同一件事。
         """
         suspended = bool(self.active_preset_id())
-        for checkbox in (getattr(self, "chk_hdr_local_dimming_memory", None),
-                         getattr(self, "chk_freesync_mode_memory", None)):
+        suffix = "（当前已使用预设，不允许启用记忆）" if suspended else ""
+        for attr, base_label in (
+            ("chk_hdr_local_dimming_memory", "HDR/SDR 分区控光记忆"),
+            ("chk_freesync_mode_memory", "FreeSync Pro 模式记忆"),
+        ):
+            checkbox = getattr(self, attr, None)
             if checkbox is None:
                 continue
             checkbox.setEnabled(not suspended)
+            checkbox.setText(f"{base_label}{suffix}")
             checkbox.setToolTip(MEMORY_TAKEOVER_HINT)
 
     def _reload_hdr_target_displays(self):
@@ -1165,7 +1172,7 @@ class PagesMixin:
         self.apply_preset_by_id(preset_id)
 
     def _preset_restore_baseline(self):
-        if not self.has_preset_snapshot():
+        if not self.has_preset_snapshot() and not self.active_preset_id():
             self.message_signal.emit("warn", "没有可恢复的状态", "还没有套用过预设")
             return
         self.restore_preset_snapshot()
