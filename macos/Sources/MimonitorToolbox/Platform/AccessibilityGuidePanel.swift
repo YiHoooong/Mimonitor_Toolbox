@@ -31,7 +31,6 @@ final class AccessibilityGuidePanelController: NSObject, NSWindowDelegate {
             isVersionUpdated: isVersionUpdated,
             onResetAndOpen: {
                 _ = HotkeyManager.resetAccessibilityPermission()
-                _ = HotkeyManager.promptForAccessibility()
                 HotkeyManager.openAccessibilitySettings()
             },
             onOpenSettingsOnly: {
@@ -138,6 +137,7 @@ private struct AccessibilityGuideView: View {
                     Text("按住此卡片，直接拖进「辅助功能」列表即可添加")
                         .font(.caption)
                         .foregroundColor(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Spacer()
                 Image(systemName: "arrow.up.right.square")

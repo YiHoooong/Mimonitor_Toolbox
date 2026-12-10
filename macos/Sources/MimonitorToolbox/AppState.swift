@@ -3342,7 +3342,6 @@ final class AppState: ObservableObject {
     /// 引导授权：弹出置顶拖拽引导悬浮窗并打开系统设置
     func requestAccessibilityPermission() {
         showAccessibilityGuide(isVersionUpdated: false)
-        _ = HotkeyManager.promptForAccessibility()
         HotkeyManager.openAccessibilitySettings()
         log("请在「系统设置 → 隐私与安全性 → 辅助功能」中拖入或勾选本应用")
     }
