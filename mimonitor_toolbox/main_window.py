@@ -338,8 +338,6 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
                 act.setCheckable(True)
                 if connected and pid == selected_id:
                     act.setChecked(True)
-                if pid == BASELINE_PRESET_ID and active_id is not None and not has_snapshot:
-                    act.setEnabled(False)
                 act.triggered.connect(
                     lambda _checked=False, target_id=pid: self.tray_apply_preset(target_id)
                 )

@@ -209,6 +209,7 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
 </dict>
 </plist>
 PLIST
+
 echo "==> 5/6 签名..."
 # 去掉浏览器下载带来的隔离属性，否则内嵌的 adb 会被 Gatekeeper 拦下
 xattr -cr "$APP_DIR" 2>/dev/null || true

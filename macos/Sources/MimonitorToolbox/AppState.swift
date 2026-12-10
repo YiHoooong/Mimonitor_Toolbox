@@ -474,11 +474,17 @@ final class AppState: ObservableObject {
         volumePollTimer = Timer.scheduledTimer(withTimeInterval: 5.0, repeats: true) { [weak self] _ in
             self?.refreshMediaVolumeState()
         }
-        // 配了快捷键却没授权：启动时引导一次。
-        // 系统授权框每个 app 只会弹一次，之后再调用是静默的，所以只在有快捷键配置时尝试。
-        if !accessibilityTrusted && !hotkeys.isEmpty {
-            DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
-                _ = HotkeyManager.promptForAccessibility()
+        // 用主可执行文件的大小 + 修改时间（附加版本号）作为指纹，无需手动改版本号也能识别覆盖更新；
+        // 若启用了快捷键/媒体键却未获辅助功能权限，弹出置顶引导悬浮窗。
+        let currentAppFingerprint = Self.currentAppBuildFingerprint()
+        let previousAppFingerprint = UserDefaults.standard.string(forKey: "last_launched_app_fingerprint")
+        let isVersionUpdated = (previousAppFingerprint != nil && previousAppFingerprint != currentAppFingerprint)
+        UserDefaults.standard.set(currentAppFingerprint, forKey: "last_launched_app_fingerprint")
+
+        if !accessibilityTrusted && hasAnyShortcutFeatureEnabled {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in
+                guard let self, !HotkeyManager.isTrusted else { return }
+                self.showAccessibilityGuide(isVersionUpdated: isVersionUpdated)
             }
         }
 
@@ -3438,9 +3444,41 @@ final class AppState: ObservableObject {
 
     // MARK: - 辅助功能权限
 
+    /// 主可执行文件指纹（版本号 + 二进制大小 + 修改时间），无需手动改版本号即可识别覆盖安装
+    private static func currentAppBuildFingerprint() -> String {
+        let short = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? ""
+        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String ?? ""
+        var exeSig = ""
+        if let exePath = Bundle.main.executablePath,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: exePath) {
+            let size = (attrs[.size] as? NSNumber)?.int64Value ?? 0
+            let mtime = Int64((attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0)
+            exeSig = "\(size):\(mtime)"
+        }
+        return "\(short)|\(build)|\(exeSig)"
+    }
+
+    /// 是否启用了任意依赖辅助功能权限的快捷键/媒体键功能
+    var hasAnyShortcutFeatureEnabled: Bool {
+        hotkeys.values.contains(where: \.isEnabled)
+            || adjustHotkeys.contains(where: \.isEnabled)
+            || mediaBrightnessKeysEnabled
+            || mediaVolumeKeysEnabled
+    }
+
+    /// 弹出置顶辅助功能引导悬浮窗（支持拖拽 App 图标添加、一键重置旧记录、授权后自动关闭）
+    func showAccessibilityGuide(isVersionUpdated: Bool = false) {
+        AccessibilityGuidePanelController.shared.show(isVersionUpdated: isVersionUpdated) { [weak self] in
+            self?.refreshAccessibilityStatus()
+        }
+    }
+
     /// app 回到前台时重新查一次：用户去系统设置勾选后切回来，警告应该自动消失
     func refreshAccessibilityStatus() {
         let trusted = HotkeyManager.isTrusted
+        if trusted {
+            AccessibilityGuidePanelController.shared.close()
+        }
         guard accessibilityTrusted != trusted else { return }
         accessibilityTrusted = trusted
         if trusted {
@@ -3451,11 +3489,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    /// 引导授权：先弹系统框（只能弹一次），同时把设置页打开
+    /// 引导授权：弹出置顶拖拽引导悬浮窗并打开系统设置
     func requestAccessibilityPermission() {
+        showAccessibilityGuide(isVersionUpdated: false)
         _ = HotkeyManager.promptForAccessibility()
         HotkeyManager.openAccessibilitySettings()
-        log("请在「系统设置 → 隐私与安全性 → 辅助功能」中勾选本应用，然后回到这里")
+        log("请在「系统设置 → 隐私与安全性 → 辅助功能」中拖入或勾选本应用")
     }
 
     // MARK: - 全局快捷键

@@ -790,12 +790,12 @@ class TrayMenuTests(TrayTestBase):
                 actions[0].trigger()
                 restore.assert_called_once()
 
-            # 激活某预设但无快照时，「无预设」应禁用
+            # 激活某预设但无快照时，「无预设」仍可点击以退出当前预设
             settings["preset_snapshot"] = None
             with mock.patch.object(mw, "load_settings", side_effect=lambda: dict(settings)), \
                     mock.patch.object(display_module, "load_settings", side_effect=lambda: dict(settings)):
                 menu_no_snap = window.build_tray_menu()
-            self.assertFalse(menu_no_snap._subMenus[0].menuActions()[0].isEnabled())
+            self.assertTrue(menu_no_snap._subMenus[0].menuActions()[0].isEnabled())
         finally:
             self._close(window)
 
