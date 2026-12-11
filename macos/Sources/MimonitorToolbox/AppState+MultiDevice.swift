@@ -215,6 +215,7 @@ extension AppState {
         pendingPresetSave?.cancel()
         pendingPresetSave = nil
         cancelAllPendingWorkAndTimers()
+        resetMediaControlState(invalidatePages: false)
         stopSourcePolling()
 
         // 3. 切换底层 AdbClient 与状态快照
@@ -264,6 +265,7 @@ extension AppState {
         guard !ip.isEmpty else { return }
 
         let wasActive = (adb.ip == ip)
+        if wasActive { resetMediaControlState(invalidatePages: false) }
         let client = sessionClients.removeValue(forKey: ip) ?? (wasActive ? adb : nil)
         let nextIP = multiDevicePool.remove(ip: ip)
         // 断开的屏不再是同步目标，避免残留导致"离线仍勾选"

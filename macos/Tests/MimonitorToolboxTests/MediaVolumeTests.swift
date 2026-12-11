@@ -97,5 +97,27 @@ final class MediaVolumeTests: XCTestCase {
         XCTAssertTrue(AudioOutputMonitor.matches(configuredName: "   ",
                                                  outputName: "MacBook Air Speakers"))
     }
+
+    func testEmptyCacheEntryIsNeverReused() {
+        let now = Date()
+        XCTAssertFalse(AudioOutputMonitor.CachePolicy.canUse(
+            "", cachedAt: now, now: now, lifetime: 1.0))
+        XCTAssertFalse(AudioOutputMonitor.CachePolicy.canUse(
+            nil, cachedAt: now, now: now, lifetime: 1.0))
+    }
+
+    func testNamedCacheEntryExpires() {
+        let now = Date()
+        XCTAssertTrue(AudioOutputMonitor.CachePolicy.canUse(
+            "Mi Monitor", cachedAt: now, now: now.addingTimeInterval(0.1), lifetime: 1.0))
+        XCTAssertFalse(AudioOutputMonitor.CachePolicy.canUse(
+            "Mi Monitor", cachedAt: now, now: now.addingTimeInterval(1.1), lifetime: 1.0))
+    }
+
+    func testCachePolicyRejectsBackwardClockChanges() {
+        let now = Date()
+        XCTAssertFalse(AudioOutputMonitor.CachePolicy.canUse(
+            "Mi Monitor", cachedAt: now, now: now.addingTimeInterval(-0.1), lifetime: 1.0))
+    }
 }
 #endif
