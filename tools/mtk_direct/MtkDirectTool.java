@@ -15,6 +15,7 @@ import android.util.Log;
 import java.io.BufferedReader;
 import java.io.BufferedWriter;
 import java.io.File;
+import java.io.FileInputStream;
 import java.io.FileOutputStream;
 import java.io.InputStreamReader;
 import java.io.OutputStreamWriter;
@@ -38,7 +39,7 @@ import java.util.concurrent.TimeUnit;
 
 public class MtkDirectTool {
     private static final String TAG = "MtkDirectTool";
-    private static final String VERSION = "v2.2";
+    private static final String VERSION = "v2.3";
     private static final int DEFAULT_DAEMON_PORT = 27891;
     private static final String RESULT_FILE = "/data/data/mitv.service/cache/.jni_result";
     private static final String BATCH_RESULT_FILE =
@@ -1023,24 +1024,43 @@ public class MtkDirectTool {
         return getGlobalSettingViaCli(key);
     }
 
+    private static void putGlobalSettingViaCli(String key, String value) throws Exception {
+        List<String> lines;
+        try {
+            lines = execCommandAndReadLines("cmd", "settings", "put", "global", key, value);
+        } catch (Throwable t) {
+            lines = execCommandAndReadLines("settings", "put", "global", key, value);
+        }
+        // `settings put` can exit 0 while printing a SecurityException.
+        // Verify by reading back so callers do not mistake a denied put
+        // for a successful one.
+        String readback = getGlobalSettingViaCli(key);
+        if (!value.equals(readback)) {
+            throw new IllegalStateException("put readback mismatch key=" + key
+                    + " want=" + value + " got=" + readback + " out=" + lines);
+        }
+    }
+
     private static void putGlobalSetting(String key, String value) throws SecurityException {
         ensureContext();
-        if (sResolver == null || sResolverPutBroken) {
-            throw new SecurityException("PUT_DENIED:" + key + ":no_resolver");
-        }
-        try {
-            boolean ok = Settings.Global.putString(sResolver, key, value);
-            if (!ok) {
+        if (sResolver != null && !sResolverPutBroken) {
+            try {
+                boolean ok = Settings.Global.putString(sResolver, key, value);
+                if (ok) {
+                    return;
+                }
                 sResolverPutBroken = true;
-                throw new SecurityException("PUT_DENIED:" + key + ":returned_false");
+            } catch (Throwable ignored) {
+                sResolverPutBroken = true;
             }
-        } catch (SecurityException se) {
-            sResolverPutBroken = true;
-            String msg = se.getMessage() == null ? "security_exception" : sanitizeSingleLine(se.getMessage());
-            if (!msg.startsWith("PUT_DENIED:")) {
-                msg = "PUT_DENIED:" + key + ":" + msg;
-            }
-            throw new SecurityException(msg, se);
+        }
+        // The app_process context can read Settings.Global but is denied
+        // putString on this firmware (observed: put=0 in the daemon PING).
+        // Fall back to the settings CLI, which runs with shell privileges
+        // inherited from ProcessBuilder and works (same fallback the read
+        // path already uses).
+        try {
+            putGlobalSettingViaCli(key, value);
         } catch (Throwable t) {
             throw new SecurityException(
                     "PUT_FAILED:" + key + ":" + t.getClass().getSimpleName() + ":" + sanitizeSingleLine(t.getMessage()),
@@ -1437,6 +1457,324 @@ public class MtkDirectTool {
     private static volatile String sLastWatchDiag = "init";
     private static volatile long sEventCount = 0;
 
+    // ---- Device-side HDR/SDR local-dimming memory (v2.3+) ----
+    // State lives in Settings.Global so the desktop app can configure/read it
+    // over plain adb while the daemon applies it with no app connected.
+    //   mimonitor_ld_memory_enabled    "1"/"0"
+    //   mimonitor_ld_memory_sdr        0..3 (null = not learned yet)
+    //   mimonitor_ld_memory_hdr        0..3
+    //   mimonitor_ld_memory_suspended  "1" while a desktop preset owns the panel
+    private static final String LD_ENABLED_KEY = "mimonitor_ld_memory_enabled";
+    private static final String LD_SDR_KEY = "mimonitor_ld_memory_sdr";
+    private static final String LD_HDR_KEY = "mimonitor_ld_memory_hdr";
+    private static final String LD_SUSPENDED_KEY = "mimonitor_ld_memory_suspended";
+    private static final String LD_LOG_FILE =
+            "/sdcard/Download/Mimonitor_Toolbox/ld_memory.log";
+    // The app_process daemon cannot write Settings.Global on this firmware
+    // (resolver put is denied and the settings CLI NPEs in AppOps because
+    // the spawned process has no package identity; the desktop app falls
+    // back to `adb shell settings put` for the same reason). LD memory
+    // state therefore lives in a properties file on /sdcard, which the
+    // daemon can write and the desktop app can read/write over plain adb:
+    //   enabled=1/0  sdr=0..3  hdr=0..3  suspended=1/0
+    private static final String LD_STATE_FILE =
+            "/sdcard/Download/Mimonitor_Toolbox/ld_memory.properties";
+    private static final String LD_JNI_KEY = "g_video__vid_local_dimming";
+    private static final long LD_APPLY_DELAY_MS = 800L;
+    private static final long LD_SUPPRESS_MS = 3000L;
+    // MtkTvAVModeBase.getVideoInfoValue(type): 2 = HDR EOTF type
+    // (0=SDR, 1=HDR10, 2=HLG, 3=Dolby Vision, ...), 19 = HDMI/DVI mode
+    // (2 = NO_SIGNAL). Anything other than 0 for type 2 counts as HDR bucket,
+    // which keeps this robust across the differing HDR-type constant tables
+    // shipped in different firmware builds.
+    private static final int VIDEO_INFO_HDR_TYPE = 2;
+    private static final int VIDEO_INFO_HDMI_DVI_MODE = 19;
+    private static final int HDMI_MODE_NO_SIGNAL = 2;
+
+    private static volatile boolean sLdEnabled = false;
+    private static volatile String sLdLastBucket = null;
+    private static volatile int sLdLastVideoType = Integer.MIN_VALUE;
+    private static volatile int sLdLastHdmiMode = Integer.MIN_VALUE;
+    private static volatile int sLdStableEvals = 0;
+    private static volatile long sLdSuppressLearnUntil = 0L;
+    private static volatile long sLdBucketSinceMs = 0L;
+
+    private static Object sAvModeInstance;
+    private static Method sGetVideoInfoMethod;
+
+    private static final Runnable sLdApplyTask = new Runnable() {
+        @Override
+        public void run() {
+            applyLdMemoryForBucket(sLdLastBucket);
+        }
+    };
+
+    private static synchronized void ensureVideoInfoHandle() throws Exception {
+        if (sGetVideoInfoMethod != null) {
+            return;
+        }
+        ClassLoader classLoader = ensureTvClassLoader();
+        Class<?> cls = classLoader.loadClass("com.mediatek.twoworlds.tv.MtkTvAVModeBase");
+        sAvModeInstance = cls.getDeclaredConstructor().newInstance();
+        sGetVideoInfoMethod = cls.getMethod("getVideoInfoValue", int.class);
+    }
+
+    private static int readVideoInfoValue(int type) {
+        try {
+            ensureVideoInfoHandle();
+            Object v = sGetVideoInfoMethod.invoke(sAvModeInstance, type);
+            return v instanceof Number ? ((Number) v).intValue() : Integer.MIN_VALUE;
+        } catch (Throwable t) {
+            return Integer.MIN_VALUE;
+        }
+    }
+
+    private static void ldAppendLog(String line) {
+        try {
+            File f = new File(LD_LOG_FILE);
+            File parent = f.getParentFile();
+            if (parent != null && !parent.exists()) {
+                parent.mkdirs();
+            }
+            try (BufferedWriter bw = new BufferedWriter(
+                    new OutputStreamWriter(new FileOutputStream(f, true), StandardCharsets.UTF_8))) {
+                bw.write(System.currentTimeMillis() + " " + line + "\n");
+            }
+        } catch (Throwable ignored) {
+        }
+        Log.d(TAG, "LD_MEM " + line);
+    }
+
+    private static Map<String, String> ldReadStateFile() {
+        Map<String, String> map = new HashMap<>();
+        try {
+            File f = new File(LD_STATE_FILE);
+            if (!f.exists()) {
+                return map;
+            }
+            try (BufferedReader br = new BufferedReader(
+                    new InputStreamReader(new FileInputStream(f), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    int eq = line.indexOf('=');
+                    if (eq > 0) {
+                        map.put(line.substring(0, eq).trim(), line.substring(eq + 1).trim());
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return map;
+    }
+
+    private static void ldWriteStateFile(Map<String, String> state) {
+        StringBuilder sb = new StringBuilder();
+        for (Map.Entry<String, String> e : state.entrySet()) {
+            sb.append(e.getKey()).append('=').append(e.getValue()).append('\n');
+        }
+        writeFile(LD_STATE_FILE, sb.toString());
+    }
+
+    private static boolean refreshLdEnabled() {
+        try {
+            Map<String, String> state = ldReadStateFile();
+            String v = state.get("enabled");
+            if (v != null) {
+                sLdEnabled = "1".equals(v) || "true".equalsIgnoreCase(v);
+                return sLdEnabled;
+            }
+            String sv = getGlobalSetting(LD_ENABLED_KEY);
+            sLdEnabled = "1".equals(sv) || "true".equalsIgnoreCase(sv);
+        } catch (Throwable ignored) {
+            // keep cached value
+        }
+        return sLdEnabled;
+    }
+
+    private static boolean ldIsSuspended() {
+        Map<String, String> state = ldReadStateFile();
+        String v = state.get("suspended");
+        if (v != null) {
+            return "1".equals(v);
+        }
+        Integer sv = ldReadIntSetting(LD_SUSPENDED_KEY);
+        return sv != null && sv.intValue() == 1;
+    }
+
+    private static Integer ldReadBucketValue(String bucket) {
+        Map<String, String> state = ldReadStateFile();
+        String v = state.get(bucket);
+        if (v != null) {
+            try {
+                return Integer.valueOf(v.trim());
+            } catch (Throwable ignored) {
+            }
+        }
+        return ldReadIntSetting("hdr".equals(bucket) ? LD_HDR_KEY : LD_SDR_KEY);
+    }
+
+    private static void ldStoreBucketValue(String bucket, int value) {
+        Map<String, String> state = ldReadStateFile();
+        // Preserve the other bucket and flags exactly as found on disk.
+        state.put(bucket, String.valueOf(value));
+        ldWriteStateFile(state);
+    }
+
+    private static Integer ldReadIntSetting(String key) {
+        try {
+            String v = getGlobalSetting(key);
+            if (v == null || "null".equals(v) || v.isEmpty()) {
+                return null;
+            }
+            return Integer.valueOf(v.trim());
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    private static String ldBucketForSignal(int hdrType, int hdmiMode) {
+        if (hdmiMode == HDMI_MODE_NO_SIGNAL || hdrType == Integer.MIN_VALUE) {
+            return null;
+        }
+        return hdrType == 0 ? "sdr" : "hdr";
+    }
+
+    private static void evaluateLdMemory(Map<String, String> diffs) {
+        try {
+            if (!refreshLdEnabled()) {
+                sLdLastBucket = null;
+                return;
+            }
+            boolean suspended = ldIsSuspended();
+            int hdrType = readVideoInfoValue(VIDEO_INFO_HDR_TYPE);
+            int hdmiMode = readVideoInfoValue(VIDEO_INFO_HDMI_DVI_MODE);
+            String bucket = ldBucketForSignal(hdrType, hdmiMode);
+
+            boolean typeChanged = hdrType != sLdLastVideoType || hdmiMode != sLdLastHdmiMode;
+            if (typeChanged) {
+                sLdStableEvals = 0;
+            } else {
+                sLdStableEvals++;
+            }
+
+            boolean ldDiff = diffs != null && (diffs.containsKey("jni:" + LD_JNI_KEY)
+                    || diffs.containsKey("picture_local_dimming")
+                    || diffs.containsKey("tv_picture_video_local_dimming"));
+            if (typeChanged || ldDiff) {
+                ldAppendLog("eval type=" + hdrType + " hdmi=" + hdmiMode
+                        + " bucket=" + bucket + " stable=" + sLdStableEvals
+                        + " suspended=" + suspended
+                        + " ldDiff=" + (diffs == null ? "?" : diffs.get("jni:" + LD_JNI_KEY)));
+            }
+            sLdLastVideoType = hdrType;
+            sLdLastHdmiMode = hdmiMode;
+            if (bucket == null) {
+                return;
+            }
+            if (suspended) {
+                if (!bucket.equals(sLdLastBucket)) {
+                    sLdLastBucket = bucket;
+                    sLdBucketSinceMs = System.currentTimeMillis();
+                }
+                return;
+            }
+
+            // Learn: someone (OSD, desktop app, remote) changed local dimming
+            // while this bucket's signal was already stable. Do not rely on
+            // the snapshot diff alone: our own apply (and changes made while
+            // no event fired) can move the register without a diff ever
+            // being observed. Compare the live register against the stored
+            // bucket value, but only once the bucket has been stable long
+            // enough that the apply for this bucket already ran (800ms
+            // delay + margin) — otherwise we would learn the firmware
+            // scene template's value instead of the user's preference.
+            long now = System.currentTimeMillis();
+            boolean bucketStableLong = sLdBucketSinceMs > 0
+                    && now - sLdBucketSinceMs > LD_APPLY_DELAY_MS + 1200L;
+            if (sLdStableEvals >= 1 && bucketStableLong && now >= sLdSuppressLearnUntil) {
+                try {
+                    int v = clamp(getJniValue(LD_JNI_KEY), 0, 3);
+                    Integer stored = ldReadBucketValue(bucket);
+                    if (stored == null || stored.intValue() != v) {
+                        ldStoreBucketValue(bucket, v);
+                        ldAppendLog("learn bucket=" + bucket + " value=" + v
+                                + " ldDiff=" + ldDiff);
+                    }
+                } catch (Throwable t) {
+                    ldAppendLog("learn failed: " + sanitizeSingleLine(String.valueOf(t.getMessage())));
+                }
+            }
+
+            // Apply: only on bucket transitions (incl. the first baseline
+            // bucket after daemon start / enable, matching desktop behaviour).
+            if (!bucket.equals(sLdLastBucket)) {
+                boolean baseline = sLdLastBucket == null;
+                sLdLastBucket = bucket;
+                sLdBucketSinceMs = now;
+                Handler h = sWatchHandler;
+                if (h != null) {
+                    h.removeCallbacks(sLdApplyTask);
+                    h.postDelayed(sLdApplyTask, LD_APPLY_DELAY_MS);
+                    ldAppendLog("schedule apply bucket=" + bucket + " baseline=" + baseline);
+                }
+            }
+        } catch (Throwable t) {
+            try {
+                ldAppendLog("evaluate failed: " + t.getClass().getSimpleName());
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
+    private static void applyLdMemoryForBucket(String bucket) {
+        try {
+            if (bucket == null || !refreshLdEnabled()) {
+                return;
+            }
+            if (ldIsSuspended()) {
+                ldAppendLog("apply skip suspended bucket=" + bucket);
+                return;
+            }
+            int hdrType = readVideoInfoValue(VIDEO_INFO_HDR_TYPE);
+            int hdmiMode = readVideoInfoValue(VIDEO_INFO_HDMI_DVI_MODE);
+            String nowBucket = ldBucketForSignal(hdrType, hdmiMode);
+            if (!bucket.equals(nowBucket)) {
+                ldAppendLog("apply abort bucket changed want=" + bucket + " now=" + nowBucket
+                        + " type=" + hdrType + " hdmi=" + hdmiMode);
+                return;
+            }
+            Integer stored = ldReadBucketValue(bucket);
+            if (stored == null) {
+                ldAppendLog("apply skip no memory bucket=" + bucket);
+                return;
+            }
+            int target = clamp(stored.intValue(), 0, 3);
+            int current;
+            try {
+                current = getJniValue(LD_JNI_KEY);
+            } catch (Throwable t) {
+                ldAppendLog("apply read current failed: " + sanitizeSingleLine(String.valueOf(t.getMessage())));
+                return;
+            }
+            if (current == target) {
+                return;
+            }
+            sLdSuppressLearnUntil = System.currentTimeMillis() + LD_SUPPRESS_MS;
+            int ret = setJniValue(LD_JNI_KEY, target, 3);
+            // Settings.Global mirrors are intentionally not written here:
+            // this process cannot putSettings on this firmware (see
+            // LD_STATE_FILE note). The JNI register is authoritative and
+            // the desktop app reads it back via batchGet in daemon mode.
+            ldAppendLog("applied bucket=" + bucket + " from=" + current
+                    + " to=" + target + " ret=" + ret);
+        } catch (Throwable t) {
+            try {
+                ldAppendLog("apply failed: " + sanitizeSingleLine(String.valueOf(t.getMessage())));
+            } catch (Throwable ignored) {
+            }
+        }
+    }
+
     private static final Runnable sDiffSnapshotTask = new Runnable() {
         @Override
         public void run() {
@@ -1497,7 +1835,10 @@ public class MtkDirectTool {
         sEventCount++;
         Handler h;
         synchronized (sWatchLock) {
-            if (sSubscribers.isEmpty() || sWatchHandler == null) {
+            if (sWatchHandler == null) {
+                return;
+            }
+            if (sSubscribers.isEmpty() && !sLdEnabled) {
                 return;
             }
             h = sWatchHandler;
@@ -1533,7 +1874,7 @@ public class MtkDirectTool {
         List<SubscriberClient> subsSnapshot;
         Set<String> unionKeys = new LinkedHashSet<>();
         synchronized (sWatchLock) {
-            if (sSubscribers.isEmpty()) {
+            if (sSubscribers.isEmpty() && !sLdEnabled) {
                 return;
             }
             subsSnapshot = new ArrayList<>(sSubscribers);
@@ -1558,6 +1899,7 @@ public class MtkDirectTool {
             }
         }
         if (diffs.isEmpty()) {
+            evaluateLdMemory(diffs);
             return;
         }
         for (SubscriberClient sub : subsSnapshot) {
@@ -1565,6 +1907,7 @@ public class MtkDirectTool {
                 sub.enqueue(d.getKey(), d.getValue());
             }
         }
+        evaluateLdMemory(diffs);
     }
 
     private static int activeWatcherCountLocked() {
@@ -1581,6 +1924,12 @@ public class MtkDirectTool {
     @SuppressWarnings("deprecation")
     private static void syncWatchRegistrationsLocked() {
         if (sSubscribers.isEmpty()) {
+            boolean keepForLdMemory = false;
+            try {
+                keepForLdMemory = refreshLdEnabled();
+            } catch (Throwable ignored) {
+            }
+            if (!keepForLdMemory) {
             if (sWatchHandler != null) {
                 sWatchHandler.removeCallbacks(sDiffSnapshotTask);
             }
@@ -1601,6 +1950,7 @@ public class MtkDirectTool {
             }
             sLastWatchSnapshot.clear();
             return;
+            }
         }
 
         if (sWatchThread == null || !sWatchThread.isAlive()) {
@@ -1679,6 +2029,9 @@ public class MtkDirectTool {
                         }
                     }
                 }
+                // Baseline evaluation so device-side LD memory applies even
+                // when (re)registered with zero desktop subscribers.
+                evaluateLdMemory(new HashMap<String, String>());
             }
         });
     }
@@ -1856,6 +2209,17 @@ public class MtkDirectTool {
         int uid = Process.myUid();
         log("DAEMON_READY port=" + port + " pid=" + pid + " uid=" + uid);
 
+        try {
+            if (refreshLdEnabled()) {
+                synchronized (sWatchLock) {
+                    syncWatchRegistrationsLocked();
+                }
+                ldAppendLog("daemon startup: ld memory enabled, watchers="
+                        + activeWatcherCountLocked());
+            }
+        } catch (Throwable ignored) {
+        }
+
         boolean running = true;
         while (running) {
             Socket client = null;
@@ -1886,6 +2250,9 @@ public class MtkDirectTool {
                     out.write("OK MtkDirectTool " + VERSION + " pid=" + pid + " uid=" + uid
                             + " put=" + putCap + " watch=" + watchCap
                             + " subs=" + subCount + " obs=" + obsCount + " ev=" + sEventCount
+                            + " ld=" + (sLdEnabled ? 1 : 0)
+                            + " ldBucket=" + (sLdLastBucket == null ? "-" : sLdLastBucket)
+                            + " ldType=" + sLdLastVideoType
                             + " diag=" + sLastWatchDiag + "\n");
                     out.write("END\n");
                     out.flush();
@@ -1931,7 +2298,7 @@ public class MtkDirectTool {
 
     public static void main(String[] args) throws Exception {
         if (args.length == 0) {
-            log("Usage: MtkDirectTool <get/set/ramp/batchGet/getMinMax/setColorGains/setHdrToneMapping/setSoundOutput/getSoundOutput/led/daemon/dump> [args]");
+            log("Usage: MtkDirectTool <get/set/ramp/batchGet/getMinMax/setColorGains/setHdrToneMapping/setSoundOutput/getSoundOutput/led/daemon/ldinfo/dump> [args]");
             System.exit(1);
             return;
         }
@@ -2109,6 +2476,29 @@ public class MtkDirectTool {
                 String result = minVal + "," + maxVal;
                 log("RESULT: RANGE " + key + " = [" + minVal + ", " + maxVal + "]");
                 writeResult(result);
+
+            } else if ("ldinfo".equals(cmd)) {
+                StringBuilder sb = new StringBuilder();
+                try {
+                    sb.append("ldEnabled=").append(refreshLdEnabled()).append("\n");
+                    sb.append("ldSdr=").append(ldReadBucketValue("sdr")).append("\n");
+                    sb.append("ldHdr=").append(ldReadBucketValue("hdr")).append("\n");
+                    sb.append("ldSuspended=").append(ldIsSuspended()).append("\n");
+                    sb.append("ldStateFile=").append(ldReadStateFile()).append("\n");
+                    sb.append("videoHdrType=").append(readVideoInfoValue(VIDEO_INFO_HDR_TYPE)).append("\n");
+                    sb.append("videoHdmiMode=").append(readVideoInfoValue(VIDEO_INFO_HDMI_DVI_MODE)).append("\n");
+                    sb.append("bucket=").append(ldBucketForSignal(
+                            readVideoInfoValue(VIDEO_INFO_HDR_TYPE),
+                            readVideoInfoValue(VIDEO_INFO_HDMI_DVI_MODE))).append("\n");
+                    sb.append("jniLocalDimming=").append(getJniValue(LD_JNI_KEY)).append("\n");
+                    sb.append("jniPictureMode=").append(getJniValue("g_video__picture_mode")).append("\n");
+                    sb.append("settingPictureMode=").append(getGlobalSetting("picture_mode")).append("\n");
+                    sb.append("settingLocalDimming=").append(getGlobalSetting("picture_local_dimming")).append("\n");
+                } catch (Throwable t) {
+                    sb.append("ERROR ").append(t.getMessage()).append("\n");
+                }
+                log("RESULT: LDINFO\n" + sb);
+                writeResult(sb.toString());
 
             } else if ("dump".equals(cmd)) {
                 StringBuilder sb = new StringBuilder();

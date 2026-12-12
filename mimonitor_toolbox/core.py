@@ -198,6 +198,7 @@ def _load_settings_unlocked(strict=False):
         "scan_block_devices": [],
         "scan_force_subnets": [],
         "hdr_sdr_local_dimming_enabled": False,
+        "hdr_local_dimming_memory_on_device": False,
         "hdr_target_display_id": "",
         "local_dimming_memory": {"sdr": None, "hdr": None},
         "local_dimming_toggle_last_value": 3,
@@ -455,6 +456,13 @@ HOTKEY_MODIFIERS = ["无", "Ctrl + Alt", "Ctrl + Shift", "Alt + Shift", "Win + S
 HOTKEY_KEYS = ["无"] + [f"F{i}" for i in range(1, 13)] + [str(i) for i in range(0, 10)] + list("ABCDEFGHIJKLMNOPQRSTUVWXYZ") + ["+", "-", "PageUp", "PageDown", "↑", "↓", "←", "→"]
 HOTKEY_EXTRA_VK = {"+": 0xBB, "-": 0xBD, "PageUp": 0x21, "PageDown": 0x22, "↑": 0x26, "↓": 0x28, "←": 0x25, "→": 0x27}
 LOCAL_DIMMING_NAMES = {0: "关", 1: "低", 2: "中", 3: "高"}
+# 设备端（jar daemon）精密控光记忆的状态文件。daemon 进程写不了
+# Settings.Global（无包身份，resolver put 被拒、settings CLI 在 AppOps
+# NPE），所以两桶值由 jar 写这个 properties 文件，桌面端用普通 adb
+# shell 读写同一个文件；enabled/suspended 额外镜像到 Settings.Global。
+LD_MEMORY_STATE_FILE = "/sdcard/Download/Mimonitor_Toolbox/ld_memory.properties"
+LD_MEMORY_ENABLED_SETTING = "mimonitor_ld_memory_enabled"
+LD_MEMORY_SUSPENDED_SETTING = "mimonitor_ld_memory_suspended"
 ADJUSTABLE_HOTKEY_PARAMS = {
     "backlight": {
         "label": "背光", "setting": "picture_backlight", "settings": ["picture_backlight", "xiaomi_picture_backlight"],

@@ -28,7 +28,31 @@ It provides:
 
 - `daemon [port]` runs the resident loopback TCP service (`PING` / `QUERY` / `BATCH` / `SUBSCRIBE` / `QUIT`).
   `SUBSCRIBE` attaches zero-polling native `MtkTvTVCallbackHandler` (`MtkTvWatchBridge`) and `FileObserver`
-  watchers while clients are connected and unregisters them automatically when the last subscriber disconnects.
+  watchers while clients are connected and unregisters them automatically when the last subscriber disconnects
+  — unless device-side local-dimming memory is enabled (below), in which case the watchers stay registered.
+- `ldinfo` dumps device-side HDR/SDR local-dimming memory state: the properties file, the signal's
+  HDR type (`MtkTvAVModeBase.getVideoInfoValue(2)`) and HDMI/DVI mode (`(19)`), the derived bucket,
+  and the live local-dimming/picture-mode registers.
+
+### Device-side HDR/SDR local-dimming memory (v2.3)
+
+When enabled, the daemon itself remembers separate 精密控光 values for SDR and HDR inputs and applies
+the right one on signal changes — with no desktop app connected, and for non-PC sources (consoles etc.).
+
+- State lives in `/sdcard/Download/Mimonitor_Toolbox/ld_memory.properties`
+  (`enabled` / `sdr` / `hdr` / `suspended`, values 0-3). The daemon process cannot write
+  `Settings.Global` on this firmware (resolver puts are denied and the `settings` CLI NPEs in
+  AppOps for lack of a package identity), so the file is authoritative; the desktop app mirrors
+  `enabled`/`suspended` into `mimonitor_ld_memory_enabled` / `mimonitor_ld_memory_suspended`
+  settings keys, which the daemon also accepts as a fallback.
+- Bucket detection reads `getVideoInfoValue(2)` on watch events (0 = SDR, anything else = HDR)
+  and ignores no-signal (`getVideoInfoValue(19) == 2`). Applies are debounced 800 ms and re-checked
+  against the live signal; self-writes suppress learning for 3 s, and learning only happens once
+  the bucket has been stable past the apply window, so firmware scene templates are not learned
+  as user preference. Decisions are appended to `ld_memory.log` next to the properties file.
+- The daemon only keeps watchers registered with zero subscribers while the feature is enabled.
+  It does not survive reboot/deep standby (STR): the desktop app re-launches it via
+  `ensure_daemon` the next time it connects.
 
 The color gain command uses the factory white-balance API
 `MtkTvFApiDisplay.setWbGainOffsetEx(...)` so red, green, and blue are committed

@@ -73,6 +73,7 @@ from .widgets import (
     AutoTaskOptionsDialog,
     ConnectionModeDialog,
     FlowContainer,
+    LdAutoSettingsDialog,
     NoWheelSlider,
     PageScrollSlider,
     PresetCard,
@@ -397,12 +398,84 @@ class PagesMixin:
         self._add_color_gain_slider(layout, "绿色增益", "green_gain", "picture_green_gain", "g_video__clr_gain_g")
         self._add_color_gain_slider(layout, "蓝色增益", "blue_gain", "picture_blue_gain", "g_video__clr_gain_b")
 
+        # 自动控光设置：开关/状态来源/jar 状态与保存配置收在弹出窗里，
+        # 入口按钮固定在精密控光这一行的最右边，点击弹出、点关闭关掉。
+        _ld_settings = load_settings()
+        self.ld_auto_settings_btn = PushButton("自动控光设置", container)
+        self.ld_auto_settings_btn.clicked.connect(self._show_ld_auto_panel)
+
+        self.ld_auto_dialog = LdAutoSettingsDialog(self)
+        _ld_panel_layout = self.ld_auto_dialog.body_layout
+
+        # 只有一套 HDR/SDR 记忆：下面那个开关决定由电脑端轮询执行，
+        # 还是托管到显示器端由 jar 按信号执行，两边的值保持同步。
+        def _ld_switch_row(title, desc):
+            # 与预设选项弹窗一致的行式：左边标题+说明，右边开关。
+            row = QHBoxLayout()
+            row.setSpacing(12)
+            text_col = QVBoxLayout()
+            text_col.setSpacing(2)
+            title_lbl = BodyLabel(title, self.ld_auto_dialog)
+            desc_lbl = CaptionLabel(desc, self.ld_auto_dialog)
+            desc_lbl.setWordWrap(True)
+            text_col.addWidget(title_lbl)
+            text_col.addWidget(desc_lbl)
+            switch = SwitchButton(self.ld_auto_dialog)
+            switch.setOnText("开")
+            switch.setOffText("关")
+            row.addLayout(text_col, 1)
+            row.addWidget(switch, 0, Qt.AlignmentFlag.AlignVCenter)
+            return row, title_lbl, switch
+
+        _ld_row, self.ld_memory_title_label, self.chk_hdr_local_dimming_memory = _ld_switch_row(
+            "HDR/SDR 分区控光记忆",
+            "按 HDR/SDR 分别记住一套精密控光档位，切换时自动套用。",
+        )
+        self.chk_hdr_local_dimming_memory.setChecked(_ld_settings.get("hdr_sdr_local_dimming_enabled", False))
+        self.chk_hdr_local_dimming_memory.checkedChanged.connect(self._toggle_hdr_local_dimming_memory)
+        _ld_panel_layout.addLayout(_ld_row)
+
+        _ld_row, self.ld_device_title_label, self.chk_hdr_ld_on_device = _ld_switch_row(
+            "托管到显示器端（支持其他信源 & 关软件生效）",
+            "开启时把当前 SDR/HDR 两套值同步到显示器，之后由 jar 按信号自动套用，"
+            "两者学习的档位都会同步回来；重启/深待机后需重新打开软件拉起。",
+        )
+        self.chk_hdr_ld_on_device.setChecked(_ld_settings.get("hdr_local_dimming_memory_on_device", False))
+        self.chk_hdr_ld_on_device.checkedChanged.connect(self._toggle_hdr_ld_on_device)
+        _ld_panel_layout.addLayout(_ld_row)
+
+        _ld_target_row = QHBoxLayout()
+        _ld_target_row.setSpacing(15)
+        _ld_target_row.addWidget(BodyLabel("HDR 状态来源", self.ld_auto_dialog))
+        self.hdr_target_combo = RefreshableComboBox(self.ld_auto_dialog)
+        self.hdr_target_combo.setToolTip(
+            "未选定时按 EDID 厂商码（XMI）自动识别小米系显示器；"
+            "识别不到或识别错的请手动指定。电脑端模式才读这里的状态；"
+            "显示器端模式按输入信号判断，不用这里。")
+        self._hdr_target_display_ids = [""]
+        self._reload_hdr_target_displays()
+        self.hdr_target_combo.setBeforePopup(self._reload_hdr_target_displays)
+        self.hdr_target_combo.currentIndexChanged.connect(self._select_hdr_target_display)
+        _ld_target_row.addWidget(self.hdr_target_combo)
+        _ld_target_row.addStretch()
+        _ld_panel_layout.addLayout(_ld_target_row)
+
+        self.hdr_memory_status_label = CaptionLabel("当前信号：未检测", self.ld_auto_dialog)
+        self.hdr_memory_status_label.setTextColor(QColor(120, 120, 120), QColor(255, 255, 255, 140))
+        self.hdr_memory_status_label.setWordWrap(True)
+        _ld_panel_layout.addWidget(self.hdr_memory_status_label)
+
+        self.ld_jar_status_label = CaptionLabel("jar 状态：未检测", self.ld_auto_dialog)
+        self.ld_jar_status_label.setTextColor(QColor(120, 120, 120), QColor(255, 255, 255, 140))
+        self.ld_jar_status_label.setWordWrap(True)
+        _ld_panel_layout.addWidget(self.ld_jar_status_label)
+
         self._btn_section(layout, "精密控光", [
             ("关", 0, lambda _: self._jni("g_video__vid_local_dimming", 0, "picture_local_dimming", "精密控光: 关", "tv_picture_video_local_dimming")),
             ("低", 1, lambda _: self._jni("g_video__vid_local_dimming", 1, "picture_local_dimming", "精密控光: 低", "tv_picture_video_local_dimming")),
             ("中", 2, lambda _: self._jni("g_video__vid_local_dimming", 2, "picture_local_dimming", "精密控光: 中", "tv_picture_video_local_dimming")),
             ("高", 3, lambda _: self._jni("g_video__vid_local_dimming", 3, "picture_local_dimming", "精密控光: 高", "tv_picture_video_local_dimming")),
-        ], state_key="picture_local_dimming")
+        ], state_key="picture_local_dimming", right_widget=self.ld_auto_settings_btn)
 
         self.hdr_tone_mapping_card = self._btn_section(layout, "HDR 色调映射", [
             ("HGiG", 0, lambda _: self._set_hdr_tone_mapping(0, "HGiG")),
@@ -1081,7 +1154,14 @@ class PagesMixin:
             if checkbox is None:
                 continue
             checkbox.setEnabled(not suspended)
-            checkbox.setText(f"{base_label}{suffix}")
+            # 分区控光记忆已是弹窗里的开关行：后缀加在标题标签上，
+            # 不能往 SwitchButton 上 setText（那是开关的开/关文字）。
+            title_label = getattr(self, "ld_memory_title_label", None) \
+                if attr == "chk_hdr_local_dimming_memory" else None
+            if title_label is not None:
+                title_label.setText(f"{base_label}{suffix}")
+            else:
+                checkbox.setText(f"{base_label}{suffix}")
             checkbox.setToolTip(MEMORY_TAKEOVER_HINT)
 
     def _reload_hdr_target_displays(self):
@@ -1722,35 +1802,8 @@ class PagesMixin:
         self._sync_countdown_enabled_ui(
             settings.get("hotkey_countdown_enabled", True))
 
-        hdr_memory_layout = QHBoxLayout()
-        hdr_memory_layout.setSpacing(15)
-        self.chk_hdr_local_dimming_memory = CheckBox(
-            "HDR/SDR 分区控光记忆", card3)
-        self.chk_hdr_local_dimming_memory.setChecked(settings.get("hdr_sdr_local_dimming_enabled", False))
-        self.chk_hdr_local_dimming_memory.stateChanged.connect(self._toggle_hdr_local_dimming_memory)
-        hdr_memory_layout.addWidget(self.chk_hdr_local_dimming_memory)
-        hdr_memory_layout.addStretch()
-        c3_lay.addLayout(hdr_memory_layout)
-
-        hdr_target_layout = QHBoxLayout()
-        hdr_target_layout.setSpacing(15)
-        hdr_target_layout.addWidget(BodyLabel("HDR 状态来源", card3))
-        self.hdr_target_combo = RefreshableComboBox(card3)
-        self.hdr_target_combo.setToolTip(
-            "未选定时按 EDID 厂商码（XMI）自动识别小米系显示器；"
-            "识别不到或识别错的请手动指定。")
-        self._hdr_target_display_ids = [""]
-        # 建页面时枚举一次；之后每次展开下拉再重新枚举（中途插拔不用重启）
-        self._reload_hdr_target_displays()
-        self.hdr_target_combo.setBeforePopup(self._reload_hdr_target_displays)
-        self.hdr_target_combo.currentIndexChanged.connect(self._select_hdr_target_display)
-        hdr_target_layout.addWidget(self.hdr_target_combo)
-        hdr_target_layout.addStretch()
-        c3_lay.addLayout(hdr_target_layout)
-
-        self.hdr_memory_status_label = CaptionLabel("当前信号：未检测", card3)
-        self.hdr_memory_status_label.setTextColor(QColor(120, 120, 120), QColor(255, 255, 255, 140))
-        c3_lay.addWidget(self.hdr_memory_status_label)
+        # HDR/SDR 分区控光记忆（开关/状态来源/状态行）已移到画面页
+        # 精密控光行右侧的「自动控光设置」展开面板里。
 
         freesync_memory_layout = QHBoxLayout()
         freesync_memory_layout.setSpacing(15)
@@ -2404,7 +2457,7 @@ class PagesMixin:
         self._register_slider_debounce_timer(name, _debounce_timer)
         parent_layout.addWidget(card)
 
-    def _btn_section(self, parent_layout, title, buttons, state_key=None, hint=None):
+    def _btn_section(self, parent_layout, title, buttons, state_key=None, hint=None, right_widget=None):
         card = SimpleCardWidget(self)
         if hint:
             outer = QVBoxLayout(card)
@@ -2446,6 +2499,9 @@ class PagesMixin:
                 btns_layout.addWidget(b)
                 
         layout.addLayout(btns_layout)
+        if right_widget is not None:
+            layout.addStretch(1)
+            layout.addWidget(right_widget)
         parent_layout.addWidget(card)
         return card
 

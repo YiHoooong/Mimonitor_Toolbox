@@ -12,6 +12,9 @@ from .core import (
     ADJUSTABLE_HOTKEY_PARAMS,
     CUSTOM_COLOR_TEMP_VALUE,
     HDR_TONE_MAPPING_UI_TO_MTK,
+    LD_MEMORY_ENABLED_SETTING,
+    LD_MEMORY_STATE_FILE,
+    LD_MEMORY_SUSPENDED_SETTING,
     LOCAL_DIMMING_NAMES,
     MEMC_CONDITION_JNI_KEYS,
     MEMC_OPTIONS,
@@ -138,6 +141,10 @@ class DisplayFeaturesMixin:
         self.current_vals = {}
         self._local_dimming_toggle_suspended = False
         self._local_dimming_memory_suppress_until = 0.0
+        self._ld_device_memory = {}
+        self._ld_device_read_at = 0.0
+        self._ld_device_reading = False
+        self._ld_device_suspended_pushed = None
         self._picture_mode_switch_seq = 0
         self._cycle_hotkey_pending = {}
         self._cycle_hotkey_timers = {}
@@ -192,6 +199,9 @@ class DisplayFeaturesMixin:
 
     @staticmethod
     def _is_checked_state(state):
+        # SwitchButton 的 checkedChanged 传 bool，CheckBox 的 stateChanged 传 int。
+        if isinstance(state, bool):
+            return state
         try:
             state_val = int(state)
         except Exception:
@@ -1610,6 +1620,198 @@ class DisplayFeaturesMixin:
     def _close_behavior_is_direct_exit(self):
         return load_settings().get("close_behavior", "tray") == "exit"
 
+    def _ld_memory_on_device(self):
+        return bool(load_settings().get("hdr_local_dimming_memory_on_device", False))
+
+    @staticmethod
+    def _parse_ld_memory_state(text):
+        result = {}
+        for line in str(text or "").splitlines():
+            if "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            if key in ("enabled", "suspended"):
+                result[key] = value.strip() in ("1", "true")
+            elif key in ("sdr", "hdr"):
+                try:
+                    result[key] = max(0, min(3, int(value.strip())))
+                except (TypeError, ValueError):
+                    pass
+        return result
+
+    def _ld_pc_bucket_values(self):
+        memory = self._get_local_dimming_memory()
+        return {k: memory[k] for k in ("sdr", "hdr") if isinstance(memory.get(k), int)}
+
+    def _push_ld_state_to_device(self, *, enabled=None, suspended=None, ensure_daemon=False, bucket_values=None):
+        """把设备端托管的开关/暂停标志与两桶值写到显示器（properties 文件 + 设置镜像）。
+
+        只有一套 HDR/SDR 记忆：托管开启时把电脑端当前两桶值同步给
+        设备（bucket_values 显式传入时覆盖设备文件里的对应桶），其余
+        推送（暂停标志等）原样保留设备文件里的值。jar 学到的新值由
+        _refresh_ld_device_memory 回读后写回电脑端记忆，完成双向同步。
+
+        jar daemon 写不了 Settings.Global，所以权威状态是 properties
+        文件；enabled/suspended 额外镜像一份到设置里，方便外部脚本读。
+        """
+        state = {
+            "enabled": 1 if (self._hdr_memory_enabled() if enabled is None else enabled) else 0,
+            "suspended": 1 if (self.memories_suspended_by_preset() if suspended is None else suspended) else 0,
+        }
+        written = {}
+
+        def operation():
+            if ensure_daemon and hasattr(self.adb, "ensure_daemon"):
+                self.adb.ensure_daemon()
+            try:
+                existing = self._parse_ld_memory_state(
+                    self.adb.shell(f"cat {LD_MEMORY_STATE_FILE}", check=False) or "")
+            except Exception:
+                existing = {}
+            merged = dict(state)
+            for key in ("sdr", "hdr"):
+                if isinstance(existing.get(key), int):
+                    merged[key] = existing[key]
+            for key, val in (bucket_values or {}).items():
+                if key in ("sdr", "hdr") and isinstance(val, int):
+                    merged[key] = max(0, min(3, val))
+            written.update(merged)
+            content = "".join(f"{k}={v}\n" for k, v in merged.items())
+            state_dir = LD_MEMORY_STATE_FILE.rsplit("/", 1)[0]
+            tmp_file = LD_MEMORY_STATE_FILE + ".tmp"
+            self.adb.shell(
+                f"mkdir -p {state_dir} && printf '%s' '{content}' > {tmp_file} "
+                f"&& mv {tmp_file} {LD_MEMORY_STATE_FILE}",
+                check=True,
+            )
+            self.adb.put(LD_MEMORY_ENABLED_SETTING, str(merged["enabled"]), check=True)
+            self.adb.put(LD_MEMORY_SUSPENDED_SETTING, str(merged["suspended"]), check=True)
+            self._ld_device_memory = self._parse_ld_memory_state(content)
+
+        def success():
+            self._ld_device_suspended_pushed = bool(written.get("suspended", state["suspended"]))
+            self.log(
+                "设备端精密控光记忆: "
+                f"{'开启' if written.get('enabled', state['enabled']) else '关闭'}"
+                f"（SDR={LOCAL_DIMMING_NAMES.get(written.get('sdr'), '--')}，"
+                f"HDR={LOCAL_DIMMING_NAMES.get(written.get('hdr'), '--')}）"
+            )
+            self._update_hdr_memory_status_label()
+
+        self._run_adb_action("设备端精密控光记忆", operation, success)
+
+    def _refresh_ld_device_memory(self, force=False):
+        """限流地从设备读回两桶记忆值（jar 在 OSD 学习后会更新文件）。"""
+        now = time.monotonic()
+        if getattr(self, "_ld_device_reading", False):
+            return
+        if not force and now - getattr(self, "_ld_device_read_at", 0.0) < 10.0:
+            return
+        if not getattr(self, "adb_connected", False):
+            return
+        self._ld_device_reading = True
+        self._ld_device_read_at = now
+
+        def operation():
+            out = self.adb.shell(f"cat {LD_MEMORY_STATE_FILE}", check=True) or ""
+            parsed = self._parse_ld_memory_state(out)
+            if parsed:
+                self._ld_device_memory = parsed
+
+        def success():
+            self._ld_device_reading = False
+            # 双向同步的回程：jar 学到的新档位写回电脑端那套记忆，
+            # 之后无论哪端执行，用的都是同一套 HDR/SDR 值。
+            if self._ld_memory_on_device():
+                device_memory = getattr(self, "_ld_device_memory", {}) or {}
+                current = self._get_local_dimming_memory()
+                changed = {
+                    key: device_memory[key]
+                    for key in ("sdr", "hdr")
+                    if isinstance(device_memory.get(key), int)
+                    and device_memory.get(key) != current.get(key)
+                }
+                if changed:
+                    update_settings({"local_dimming_memory": {**current, **changed}})
+            self._update_hdr_memory_status_label()
+
+        def failure():
+            self._ld_device_reading = False
+
+        self._run_adb_action("读取设备端精密控光记忆", operation, success, failure)
+
+    def _sync_ld_device_suspended(self):
+        if not self._ld_memory_on_device() or not self._hdr_memory_enabled():
+            return
+        if not getattr(self, "adb_connected", False):
+            return
+        desired = self.memories_suspended_by_preset()
+        if getattr(self, "_ld_device_suspended_pushed", None) == desired:
+            return
+        self._ld_device_suspended_pushed = desired
+        self._push_ld_state_to_device(suspended=desired)
+
+    def _show_ld_auto_panel(self):
+        dialog = getattr(self, "ld_auto_dialog", None)
+        if dialog is None:
+            return
+        self._refresh_ld_device_memory(force=True)
+        self._update_ld_jar_status_label()
+        dialog.show_centered()
+
+    def _update_ld_jar_status_label(self):
+        """刷新自动控光弹窗里的 jar 状态一行（短文案）。
+
+        两桶值已经在上面的记忆模式状态行里显示，jar 这边只报
+        运行/托管状态和它当前看到的信号，不再重复配置数值。
+        """
+        status_label = getattr(self, "ld_jar_status_label", None)
+        if status_label is None:
+            return
+        adb = getattr(self, "adb", None)
+        if not getattr(self, "adb_connected", False) or adb is None:
+            status_text = "jar 状态：未连接显示器"
+        elif getattr(adb, "_daemon_ready", False):
+            ld_enabled = getattr(adb, "_daemon_ld_enabled", None)
+            bucket = getattr(adb, "_daemon_ld_bucket", None)
+            if ld_enabled:
+                bucket_text = {"hdr": "HDR", "sdr": "SDR"}.get(bucket)
+                status_text = "jar 状态：运行中（托管中"
+                status_text += f"，当前信号 {bucket_text}" if bucket_text else ""
+                status_text += "）"
+            elif ld_enabled is False:
+                status_text = "jar 状态：运行中（未托管）"
+            else:
+                status_text = "jar 状态：运行中"
+        elif getattr(adb, "is_daemon_mode", None) is not None and not adb.is_daemon_mode():
+            status_text = "jar 状态：标准 ADB 模式下不可用"
+        else:
+            status_text = "jar 状态：未运行（连接后自动拉起）"
+        status_label.setText(status_text)
+
+    def _toggle_hdr_ld_on_device(self, state):
+        on_device = self._is_checked_state(state)
+        update_settings({"hdr_local_dimming_memory_on_device": on_device})
+        self._ld_device_suspended_pushed = None
+        if not self._hdr_memory_enabled():
+            self.log(
+                "设备端精密控光记忆: 已记住选择，开启分区控光记忆后生效"
+                if on_device else "设备端精密控光记忆: 已切回电脑端"
+            )
+            self._update_hdr_memory_status_label()
+            return
+        if on_device:
+            # 托管开启：把电脑端当前两套值直接同步给设备，之后双向同步。
+            self.log("HDR/SDR 分区控光记忆: 改由显示器端运行（软件关闭后仍生效）")
+            self._push_ld_state_to_device(
+                ensure_daemon=True, bucket_values=self._ld_pc_bucket_values())
+        else:
+            self.log("HDR/SDR 分区控光记忆: 改由电脑端运行")
+            # 先关掉设备端执行权，避免 jar 与 PC 轮询双写。
+            self._push_ld_state_to_device(enabled=False)
+        self._update_hdr_memory_status_label()
+
     def _toggle_hdr_local_dimming_memory(self, state):
         enabled = self._is_checked_state(state)
         update_settings({"hdr_sdr_local_dimming_enabled": enabled})
@@ -1619,9 +1821,16 @@ class DisplayFeaturesMixin:
             self._hdr_state_source = None
             self._hdr_windows_state = None
             self.log("HDR/SDR 分区控光记忆: 开启")
+            if self._ld_memory_on_device():
+                self._push_ld_state_to_device(
+                    ensure_daemon=True, bucket_values=self._ld_pc_bucket_values())
+                self._update_hdr_memory_status_label("正在同步到显示器端")
+                return
             self._update_hdr_memory_status_label("正在检测 Windows HDR")
             self._schedule_hdr_memory_check("enabled", delay_ms=80)
         else:
+            if self._ld_memory_on_device():
+                self._push_ld_state_to_device(enabled=False)
             self.log("HDR/SDR 分区控光记忆: 关闭")
             self._update_hdr_memory_status_label()
 
@@ -1898,6 +2107,10 @@ class DisplayFeaturesMixin:
             self._update_hdr_memory_status_label("显示器息屏中（暂停联动）")
             return
 
+        if self._ld_memory_on_device():
+            self._refresh_ld_device_memory()
+            self._sync_ld_device_suspended()
+
         win_state = self._query_windows_hdr_state()
         if win_state is None:
             self._hdr_windows_state = None
@@ -2053,6 +2266,7 @@ class DisplayFeaturesMixin:
         state_text = "未知" if state is None else ("HDR" if state else "SDR")
         state_source = getattr(self, "_hdr_state_source", None)
         state_source_text = f"（{state_source}）" if state_source and state is not None else ""
+        # 本主机页的状态行只显示电脑端那一套值；设备端的值在其他信源页看。
         memory = self._get_local_dimming_memory()
         sdr_val = memory.get("sdr")
         hdr_val = memory.get("hdr")
@@ -2061,7 +2275,7 @@ class DisplayFeaturesMixin:
         prefix = "已开启" if enabled else "已关闭"
         source_text = f"，{source}" if source and state is None else ""
         runtime_note = ""
-        if enabled and self._close_behavior_is_direct_exit():
+        if enabled and self._close_behavior_is_direct_exit() and not self._ld_memory_on_device():
             runtime_note = "；已选择直接退出，此功能仅在应用运行时生效"
             label.setTextColor(QColor(216, 59, 1), QColor(216, 59, 1))
         else:
@@ -2076,10 +2290,12 @@ class DisplayFeaturesMixin:
         else:
             target = "未找到目标显示器"
         label.setText(
-            f"目标屏：{target}；分区控光记忆：{prefix}，当前信号：{state_text}"
+            f"目标屏：{target}；分区控光记忆：{prefix}"
+            f"{'（显示器端）' if self._ld_memory_on_device() else ''}，当前信号：{state_text}"
             f"{state_source_text}，记忆模式：SDR={sdr_text}，HDR={hdr_text}"
             f"{source_text}{runtime_note}"
         )
+        self._update_ld_jar_status_label()
 
     def _schedule_hdr_memory_apply(self, delay_ms=250):
         timer = getattr(self, "_hdr_memory_apply_timer", None)
@@ -2090,6 +2306,9 @@ class DisplayFeaturesMixin:
 
     def _apply_hdr_memory_for_current_state(self):
         if self.memories_suspended_by_preset():
+            return
+        if self._ld_memory_on_device():
+            # 显示器端 jar 负责套用，电脑端轮询不得双写。
             return
         if not self._hdr_memory_enabled() or not getattr(self, "adb_connected", False):
             return
@@ -2174,6 +2393,19 @@ class DisplayFeaturesMixin:
         if value == 0 and getattr(self, "_local_dimming_toggle_suspended", False):
             return
         bucket = force_bucket
+        if bucket is None and self._ld_memory_on_device():
+            adb = getattr(self, "adb", None)
+            # 缓存的 ldBucket 只在 PING 时更新，信号刚变过时可能是旧桶，
+            # 学档位前先拉一次新鲜的（失败就用缓存值兜底）。
+            refresh = getattr(adb, "refresh_daemon_pong", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:
+                    pass
+            device_bucket = getattr(adb, "_daemon_ld_bucket", None)
+            if device_bucket in ("sdr", "hdr"):
+                bucket = device_bucket
         if bucket is None:
             state = getattr(self, "_hdr_last_state", None)
             if state is None:
@@ -2189,6 +2421,10 @@ class DisplayFeaturesMixin:
         if log_change:
             state_name = "HDR" if bucket == "hdr" else "SDR"
             self.log(f"已记忆 {state_name} 精密控光: {LOCAL_DIMMING_NAMES.get(value, value)}")
+        if self._ld_memory_on_device():
+            # 双向同步：电脑端这次手动改的档位立刻推给 jar，避免随后被
+            # jar 按旧值套回，或 jar 的学习回滚电脑端刚记的值。
+            self._push_ld_state_to_device(bucket_values={bucket: value})
 
     def _highlight_btn(self, btn, is_active):
         if isinstance(btn, ToggleButton):

@@ -85,6 +85,10 @@ final class AdbClient {
     private var daemonPutSupported: Bool?
     private var daemonVolSupported: Bool?
     private var daemonWatchSupported: Bool = false
+    private var daemonVersion: String?
+    private var daemonLdEnabled: Bool?
+    private var daemonLdBucket: String?
+    private var daemonLdType: Int?
     private var daemonJarHealedIp: String = ""
     private var daemonRetryAfter: Date = .distantPast
     private var daemonNeedsRestart: Bool = false
@@ -1002,6 +1006,10 @@ final class AdbClient {
         daemonPutSupported = nil
         daemonVolSupported = nil
         daemonWatchSupported = false
+        daemonVersion = nil
+        daemonLdEnabled = nil
+        daemonLdBucket = nil
+        daemonLdType = nil
         daemonJarHealedIp = ""
         daemonRetryAfter = .distantPast
         daemonNeedsRestart = false
@@ -1099,7 +1107,12 @@ final class AdbClient {
         daemonStateLock.lock()
         defer { daemonStateLock.unlock() }
         var watchCap = false
-        for token in pongLine.split(whereSeparator: \.isWhitespace) {
+        let tokens = pongLine.split(whereSeparator: \.isWhitespace)
+        // PONG 格式: OK MtkDirectTool v2.3 pid=.. uid=.. put=.. watch=.. ld=1 ldBucket=hdr ldType=1
+        if tokens.count >= 3, tokens[2].hasPrefix("v") {
+            daemonVersion = String(tokens[2])
+        }
+        for token in tokens {
             if token == "put=0" {
                 daemonPutSupported = false
             } else if token == "put=1" {
@@ -1112,9 +1125,35 @@ final class AdbClient {
                 watchCap = true
             } else if token == "watch=0" {
                 watchCap = false
+            } else if token == "ld=1" {
+                daemonLdEnabled = true
+            } else if token == "ld=0" {
+                daemonLdEnabled = false
+            } else if token.hasPrefix("ldBucket=") {
+                let value = String(token.dropFirst("ldBucket=".count))
+                daemonLdBucket = value.isEmpty ? nil : value
+            } else if token.hasPrefix("ldType=") {
+                daemonLdType = Int(token.dropFirst("ldType=".count))
             }
         }
         daemonWatchSupported = watchCap
+    }
+
+    /// jar 设备端精密控光记忆的运行状态快照（来自最近一次 PING 应答）。
+    func daemonLdState() -> (ready: Bool, version: String?, enabled: Bool?, bucket: String?, type: Int?) {
+        daemonStateLock.lock()
+        defer { daemonStateLock.unlock() }
+        return (daemonReady, daemonVersion, daemonLdEnabled, daemonLdBucket, daemonLdType)
+    }
+
+    /// 主动 PING 一次并刷新缓存状态；ldBucket 只在应答里更新，
+    /// 需要新鲜桶值时（如托管模式下学档位前）调它。
+    @discardableResult
+    func refreshDaemonPong(timeout: TimeInterval = 1.2) -> Bool {
+        guard let pong = daemonSocketRequest("PING\n", timeout: timeout),
+              let head = pong.first else { return false }
+        parseDaemonPong(head)
+        return true
     }
 
     @discardableResult

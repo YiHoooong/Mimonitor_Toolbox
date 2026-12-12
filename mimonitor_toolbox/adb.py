@@ -463,6 +463,10 @@ class Adb:
         self._daemon_put_supported = None
         self._daemon_vol_supported = None
         self._daemon_watch_supported = False
+        self._daemon_version = None
+        self._daemon_ld_enabled = None
+        self._daemon_ld_bucket = None
+        self._daemon_ld_type = None
         self._daemon_jar_healed_ip = ""
         self._daemon_retry_after = 0.0
         self._daemon_needs_restart = False
@@ -647,6 +651,10 @@ class Adb:
             self._daemon_put_supported = None
             self._daemon_vol_supported = None
             self._daemon_watch_supported = False
+            self._daemon_version = None
+            self._daemon_ld_enabled = None
+            self._daemon_ld_bucket = None
+            self._daemon_ld_type = None
             self._daemon_jar_healed_ip = ""
             self._daemon_retry_after = 0.0
             self._daemon_needs_restart = False
@@ -780,7 +788,11 @@ class Adb:
 
     def _parse_daemon_pong(self, pong_line):
         watch_supported = False
-        for token in str(pong_line or "").split():
+        tokens = str(pong_line or "").split()
+        # PONG 格式: OK MtkDirectTool v2.3 pid=.. uid=.. put=.. watch=.. ld=1 ldBucket=hdr ldType=1
+        if len(tokens) >= 3 and tokens[2].startswith("v"):
+            self._daemon_version = tokens[2]
+        for token in tokens:
             if token == "put=0":
                 self._daemon_put_supported = False
             elif token == "put=1":
@@ -789,7 +801,30 @@ class Adb:
                 watch_supported = True
             elif token == "watch=0":
                 watch_supported = False
+            elif token == "ld=1":
+                self._daemon_ld_enabled = True
+            elif token == "ld=0":
+                self._daemon_ld_enabled = False
+            elif token.startswith("ldBucket="):
+                self._daemon_ld_bucket = token.split("=", 1)[1] or None
+            elif token.startswith("ldType="):
+                try:
+                    self._daemon_ld_type = int(token.split("=", 1)[1])
+                except (TypeError, ValueError):
+                    self._daemon_ld_type = None
         self._daemon_watch_supported = watch_supported
+
+    def refresh_daemon_pong(self, timeout=1.2):
+        """主动 PING 一次并刷新缓存的 daemon 状态（含 jar 的 ldBucket/ldType）。
+
+        ldBucket 只在 PING 应答里更新；信号刚切换、还没轮询到时缓存
+        可能是上一个桶，调用方需要新鲜值时用这个强制拉一次。
+        """
+        pong = self._daemon_socket_request("PING\n", timeout=timeout)
+        if pong:
+            self._parse_daemon_pong(pong[0])
+            return pong[0]
+        return None
 
     def ensure_daemon(self, check=False):
         if not self.is_daemon_mode() or not self.ip:

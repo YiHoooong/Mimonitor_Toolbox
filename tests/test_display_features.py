@@ -3313,5 +3313,107 @@ class DisplayFeatureRegressionFixTests(unittest.TestCase):
         self.assertTrue(any("SDR PC DCI-P3" in line for line in logs))
 
 
+class DeviceLocalDimmingMemoryTests(unittest.TestCase):
+    def _host(self, on_device):
+        from mimonitor_toolbox.display_features import DisplayFeaturesMixin
+
+        class Host(DisplayFeaturesMixin):
+            def __init__(self):
+                self.current_vals = {"picture_local_dimming": 0}
+                self.saved = []
+                self.applied = []
+                self.adb_connected = True
+                self._hdr_last_state = False
+
+            def log(self, message):
+                pass
+
+            def _hdr_memory_enabled(self):
+                return True
+
+            def _save_local_dimming_memory(self, memory):
+                self.saved.append(dict(memory))
+
+            def _get_local_dimming_memory(self):
+                return {"sdr": 3, "hdr": 3}
+
+            def _set_local_dimming_for_memory(self, value, message):
+                self.applied.append(value)
+
+            def _push_ld_state_to_device(self, **kwargs):
+                self.pushes.append(kwargs.get("bucket_values"))
+
+        host = Host()
+        host.pushes = []
+        settings = {
+            "active_preset_id": None,
+            "hdr_sdr_local_dimming_enabled": True,
+            "hdr_local_dimming_memory_on_device": on_device,
+        }
+        return host, settings
+
+    def _run(self, on_device, fn):
+        from mimonitor_toolbox import display_features
+
+        host, settings = self._host(on_device)
+        with mock.patch.object(display_features, "load_settings",
+                               side_effect=lambda: dict(settings)):
+            fn(host)
+        return host
+
+    def test_parse_ld_memory_state_file(self):
+        from mimonitor_toolbox.display_features import DisplayFeaturesMixin
+
+        parsed = DisplayFeaturesMixin._parse_ld_memory_state(
+            "enabled=1\nsdr=3\nhdr=9\nsuspended=0\ngarbage\nsdr2=1\n")
+        self.assertEqual(parsed, {"enabled": True, "sdr": 3, "hdr": 3, "suspended": False})
+        self.assertEqual(DisplayFeaturesMixin._parse_ld_memory_state(""), {})
+
+    def test_on_device_blocks_pc_applying_but_syncs_learning(self):
+        """托管到显示器端：PC 轮询不再套用，但手动改档要双向同步两套值。"""
+        host = self._run(True, lambda h: h._remember_local_dimming_value(2))
+        self.assertTrue(host.saved)
+        self.assertEqual(host.saved[-1].get("sdr"), 2)
+        self.assertEqual(host.pushes, [{"sdr": 2}])
+        host = self._run(True, lambda h: h._apply_hdr_memory_for_current_state())
+        self.assertEqual(host.applied, [])
+
+    def test_on_device_falls_back_to_refreshed_jar_bucket(self):
+        """Windows 状态未知时用 jar 上报的桶学档位，且先刷新 PING 再读。"""
+        from mimonitor_toolbox import display_features
+
+        host, settings = self._host(True)
+        host._hdr_last_state = None
+
+        class FakeAdb:
+            _daemon_ld_bucket = "sdr"  # 旧缓存
+
+            def refresh_daemon_pong(self):
+                self._daemon_ld_bucket = "hdr"  # 刷新后的真实信号
+
+        host.adb = FakeAdb()
+        with mock.patch.object(display_features, "load_settings",
+                               side_effect=lambda: dict(settings)):
+            host._remember_local_dimming_value(2)
+        self.assertEqual(host.saved[-1].get("hdr"), 2)
+        self.assertEqual(host.pushes, [{"hdr": 2}])
+
+    def test_dolby_vision_modes_are_in_hdr_family(self):
+        """杜比视界恒为 HDR：MTK 场景 4/5/6/13/59/61 必须都在 HDR 集合里，
+        否则 _scene_is_hdr 会把杜比场景误判成 SDR 走错记忆桶。"""
+        from mimonitor_toolbox.core import HDR_TONE_MAPPING_PICTURE_MODES, PICTURE_SCENE_NAMES
+
+        for mode in (4, 5, 6, 13, 59, 61):
+            self.assertTrue(PICTURE_SCENE_NAMES[mode].startswith("Dolby Vision"), mode)
+            self.assertIn(mode, HDR_TONE_MAPPING_PICTURE_MODES)
+
+    def test_pc_mode_still_learns_and_applies(self):
+        host = self._run(False, lambda h: h._remember_local_dimming_value(2))
+        self.assertTrue(host.saved)
+        self.assertEqual(host.pushes, [])
+        host = self._run(False, lambda h: h._apply_hdr_memory_for_current_state())
+        self.assertEqual(host.applied, [3])
+
+
 if __name__ == "__main__":
     unittest.main()

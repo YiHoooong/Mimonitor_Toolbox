@@ -282,10 +282,16 @@ final class AppState: ObservableObject {
     /// 检测到旧包名时置 true，由 UI 弹确认框；用户确认后调用 migrateGuardian()
     @Published var guardianMigrationPrompt = false
     @Published var hdrMemoryEnabled = UserDefaults.standard.bool(forKey: "hdr_sdr_local_dimming_enabled")
+    /// 托管到显示器端（jar 按输入信号执行），与 Windows 版同名设置对应。
+    @Published var hdrMemoryOnDevice = UserDefaults.standard.bool(forKey: "hdr_local_dimming_memory_on_device")
+    @Published var ldJarStatusText = ""
     /// 显示器当前是否处于 4K UI 模式（由 check4KState 检测得到）
     @Published var is4KUI = false
     @Published var freesyncMemoryEnabled = UserDefaults.standard.bool(forKey: "freesync_mode_memory_enabled")
     @Published var hdrMemoryStatusText = ""
+    private var ldDeviceSuspendedPushed: Bool?
+    private var ldDeviceLastRead: Date?
+    private var ldDeviceReading = false
     @Published var freesyncMemoryStatusText = ""
     /// 准星是否只在游戏模式下生效。默认值 true 在 App.init() 里用
     /// register(defaults:) 注册，所以这里可以直接用 bool(forKey:)。
@@ -1972,10 +1978,29 @@ final class AppState: ObservableObject {
         guard isConnected else { return log("未连接") }
         currentValues["picture_local_dimming"] = String(value)
         log("精密控光: \(["关", "低", "中", "高"][value])")
-        if hdrMemoryEnabled, !memoriesSuspendedByPreset, let state = hdrLastState {
-            var m = localDimmingMemory()
-            m[state ? "hdr" : "sdr"] = value
-            saveLocalDimmingMemory(m)
+        if hdrMemoryEnabled, !memoriesSuspendedByPreset {
+            var bucket: String?
+            if hdrMemoryOnDevice {
+                // 托管时以 jar 当前信号桶为准（先刷新 PING，缓存可能是上一个桶）。
+                let refreshed = adb.refreshDaemonPong()
+                let snap = adb.daemonLdState()
+                if (snap.ready || refreshed), let deviceBucket = snap.bucket,
+                   ["sdr", "hdr"].contains(deviceBucket) {
+                    bucket = deviceBucket
+                }
+            }
+            if bucket == nil, let state = hdrLastState {
+                bucket = state ? "hdr" : "sdr"
+            }
+            if let bucket {
+                var m = localDimmingMemory()
+                m[bucket] = value
+                saveLocalDimmingMemory(m)
+                if hdrMemoryOnDevice {
+                    // 双向同步：电脑端这次手动改的档位立刻推给 jar。
+                    pushLdStateToDevice(bucketValues: [bucket: value])
+                }
+            }
         }
         runPictureChange {
             try? self.adb.batchWrites {
@@ -3139,14 +3164,119 @@ final class AppState: ObservableObject {
 
     // MARK: - HDR / SDR 分区控光记忆
 
+    /// 设备端状态文件（与 Windows 版共用同一份约定，jar daemon 读写）。
+    private let ldStateFilePath = "/sdcard/Download/Mimonitor_Toolbox/ld_memory.properties"
+
     func toggleHdrMemory(_ enabled: Bool) {
         guard let enabled = presetControlPolicy.memoryPreferenceChange(requested: enabled) else { return }
         hdrMemoryEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "hdr_sdr_local_dimming_enabled")
         hdrLastState = nil
         log("HDR/SDR 分区控光记忆: \(enabled ? "开启" : "关闭")")
+        if enabled && hdrMemoryOnDevice {
+            // 托管中开启总开关：把当前两套值同步给设备并拉起 daemon。
+            pushLdStateToDevice(ensureDaemon: true, bucketValues: localDimmingMemory())
+        }
+        if !enabled && hdrMemoryOnDevice {
+            pushLdStateToDevice(enabled: false)
+        }
         updateHdrMemoryStatus()
         if enabled { pollHdrState(force: true) }
+    }
+
+    func toggleHdrMemoryOnDevice(_ onDevice: Bool) {
+        hdrMemoryOnDevice = onDevice
+        UserDefaults.standard.set(onDevice, forKey: "hdr_local_dimming_memory_on_device")
+        ldDeviceSuspendedPushed = nil
+        if !hdrMemoryEnabled {
+            log(onDevice ? "设备端精密控光记忆: 已记住选择，开启分区控光记忆后生效" : "设备端精密控光记忆: 已切回电脑端")
+            updateHdrMemoryStatus()
+            return
+        }
+        if onDevice {
+            log("HDR/SDR 分区控光记忆: 改由显示器端运行（软件关闭后仍生效）")
+            pushLdStateToDevice(ensureDaemon: true, bucketValues: localDimmingMemory())
+        } else {
+            log("HDR/SDR 分区控光记忆: 改由电脑端运行")
+            // 先关掉设备端执行权，避免 jar 与本机轮询双写。
+            pushLdStateToDevice(enabled: false)
+        }
+        updateHdrMemoryStatus()
+    }
+
+    private func parseLdStateFile(_ text: String) -> [String: String] {
+        var result: [String: String] = [:]
+        for line in text.split(whereSeparator: \.isNewline) {
+            guard let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq]).trimmingCharacters(in: .whitespaces)
+            let value = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespaces)
+            if !key.isEmpty { result[key] = value }
+        }
+        return result
+    }
+
+    /// 把开关/暂停标志（与可选的两桶值）写到设备状态文件。
+    /// 不传 bucketValues 时原样保留设备文件里已有的两桶值。
+    private func pushLdStateToDevice(enabled: Bool? = nil, suspended: Bool? = nil,
+                                     bucketValues: [String: Int]? = nil, ensureDaemon: Bool = false) {
+        let enabledValue = enabled ?? hdrMemoryEnabled
+        let suspendedValue = suspended ?? memoriesSuspendedByPreset
+        runBackground {
+            if ensureDaemon { _ = try? self.adb.ensureDaemon() }
+            let existing = self.parseLdStateFile(self.adb.shell("cat \(self.ldStateFilePath)"))
+            var merged: [String: String] = [
+                "enabled": enabledValue ? "1" : "0",
+                "suspended": suspendedValue ? "1" : "0",
+            ]
+            for key in ["sdr", "hdr"] {
+                if let raw = existing[key] { merged[key] = raw }
+                if let value = bucketValues?[key] { merged[key] = String(max(0, min(3, value))) }
+            }
+            let content = merged.keys.sorted().map { "\($0)=\(merged[$0] ?? "")" }.joined(separator: "\n") + "\n"
+            let tmp = self.ldStateFilePath + ".tmp"
+            _ = self.adb.shell("mkdir -p /sdcard/Download/Mimonitor_Toolbox && printf '%s' '\(content)' > \(tmp) && mv \(tmp) \(self.ldStateFilePath)")
+            self.adb.settingsPut("mimonitor_ld_memory_enabled", enabledValue ? "1" : "0")
+            self.adb.settingsPut("mimonitor_ld_memory_suspended", suspendedValue ? "1" : "0")
+            DispatchQueue.main.async {
+                self.ldDeviceSuspendedPushed = suspendedValue
+                self.log("设备端精密控光记忆: \(enabledValue ? "开启" : "关闭")")
+                self.updateHdrMemoryStatus()
+            }
+        }
+    }
+
+    /// 限流回读设备状态文件；托管中把 jar 学到的档位写回本机记忆（双向同步回程）。
+    private func refreshLdDeviceMemory(force: Bool = false) {
+        guard hdrMemoryOnDevice, isConnected, !ldDeviceReading else { return }
+        if !force, let last = ldDeviceLastRead, Date().timeIntervalSince(last) < 10 { return }
+        ldDeviceReading = true
+        ldDeviceLastRead = Date()
+        runBackground {
+            let parsed = self.parseLdStateFile(self.adb.shell("cat \(self.ldStateFilePath)"))
+            DispatchQueue.main.async {
+                self.ldDeviceReading = false
+                if self.hdrMemoryOnDevice {
+                    var m = self.localDimmingMemory()
+                    var changed = false
+                    for key in ["sdr", "hdr"] {
+                        if let raw = parsed[key], let value = Int(raw), m[key] != value {
+                            m[key] = max(0, min(3, value))
+                            changed = true
+                        }
+                    }
+                    if changed { self.saveLocalDimmingMemory(m) }
+                }
+                self.updateHdrMemoryStatus()
+            }
+        }
+    }
+
+    private func syncLdDeviceSuspended() {
+        guard hdrMemoryOnDevice, hdrMemoryEnabled, isConnected else { return }
+        let desired = memoriesSuspendedByPreset
+        guard ldDeviceSuspendedPushed != desired else { return }
+        ldDeviceSuspendedPushed = desired
+        pushLdStateToDevice(suspended: desired)
     }
 
     /// 最近一次判定 HDR 用的是哪条信号，用于界面说明
@@ -3175,6 +3305,14 @@ final class AppState: ObservableObject {
             schedulePictureRefreshAfterHdrChange()
         }
 
+        if hdrMemoryOnDevice {
+            // 托管到显示器端：本机轮询只负责回读同步与暂停标志，
+            // 套用由 jar 按信号执行（与 Windows 版一致，避免双写）。
+            refreshLdDeviceMemory()
+            syncLdDeviceSuspended()
+            return
+        }
+
         guard hdrMemoryEnabled, !memoriesSuspendedByPreset else { return }
         if force || changed {
             applyHdrMemory(state: state)
@@ -3190,7 +3328,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyHdrMemory(state: Bool) {
-        guard isConnected, !memoriesSuspendedByPreset else { return }
+        guard isConnected, !memoriesSuspendedByPreset, !hdrMemoryOnDevice else { return }
         let bucket = state ? "hdr" : "sdr"
         guard let value = localDimmingMemory()[bucket] else { return }
 
@@ -3230,11 +3368,33 @@ final class AppState: ObservableObject {
         let sdrText = m["sdr"].map { ["关", "低", "中", "高"][$0] } ?? "--"
         let hdrText = m["hdr"].map { ["关", "低", "中", "高"][$0] } ?? "--"
         let sourceText = hdrStateSource.isEmpty ? "" : "（\(hdrStateSource)）"
-        let status = memoriesSuspendedByPreset ? "已锁定（预设生效或切换中）" : (hdrMemoryEnabled ? "已开启" : "已关闭")
+        let status = memoriesSuspendedByPreset ? "已锁定（预设生效或切换中）"
+            : (hdrMemoryEnabled ? (hdrMemoryOnDevice ? "已开启（托管到显示器端）" : "已开启") : "已关闭")
         let text = "分区控光记忆：\(status)，当前信号：\(stateText)\(sourceText)，记忆模式：SDR=\(sdrText) / HDR=\(hdrText)"
         // 只在内容真的变了才赋值：@Published 每次赋值都会让整个界面重绘，
         // 而 HDR 状态是 3 秒轮询一次，无脑赋值等于每 3 秒全量重绘一次。
         if hdrMemoryStatusText != text { hdrMemoryStatusText = text }
+
+        let snap = adb.daemonLdState()
+        let jarText: String
+        if !isConnected {
+            jarText = "jar 状态：未连接显示器"
+        } else if snap.ready {
+            if snap.enabled == true {
+                let bucketText = snap.bucket == "hdr" ? "HDR" : (snap.bucket == "sdr" ? "SDR" : nil)
+                let bucketSuffix = bucketText.map { "，当前信号 \($0)" } ?? ""
+                jarText = "jar 状态：运行中（托管中\(bucketSuffix)）"
+            } else if snap.enabled == false {
+                jarText = "jar 状态：运行中（未托管）"
+            } else {
+                jarText = "jar 状态：运行中"
+            }
+        } else if !adb.isDaemonMode {
+            jarText = "jar 状态：标准 ADB 模式下不可用"
+        } else {
+            jarText = "jar 状态：未运行（连接后自动拉起）"
+        }
+        if ldJarStatusText != jarText { ldJarStatusText = jarText }
     }
 
     // MARK: - FreeSync Pro 模式记忆

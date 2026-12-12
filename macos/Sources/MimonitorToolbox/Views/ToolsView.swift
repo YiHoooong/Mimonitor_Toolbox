@@ -172,7 +172,15 @@ struct ToolsView: View {
                         set: { state.toggleHdrMemory($0) }
                     ))
                     .disabled(state.memoriesSuspendedByPreset)
+                    Toggle("托管到显示器端（支持其他信源 & 关软件生效）", isOn: Binding(
+                        get: { state.hdrMemoryOnDevice },
+                        set: { state.toggleHdrMemoryOnDevice($0) }
+                    ))
+                    Text("开启时把当前 SDR/HDR 两套值同步到显示器，之后由 jar 按信号自动套用，"
+                         "两者学习的档位都会同步回来；重启/深待机后需重新打开软件拉起。")
+                        .font(.caption).foregroundColor(.secondary)
                     Text(state.hdrMemoryStatusText).font(.callout).foregroundColor(.secondary)
+                    Text(state.ldJarStatusText).font(.callout).foregroundColor(.secondary)
                     if state.memoriesSuspendedByPreset {
                         Label("使用预设期间已锁定，返回无预设后恢复原设置。", systemImage: "lock.fill")
                             .font(.caption).foregroundColor(.secondary)

@@ -1282,6 +1282,32 @@ class CloseConfirmDialog(QDialog):
         self.accept()
 
 
+class LdAutoSettingsDialog(MessageBoxBase):
+    """自动控光设置弹窗：开关、状态来源与 jar 状态/保存配置。
+
+    样式与 PresetOptionsDialog 对齐（MessageBoxBase：遮罩、阴影、
+    底部按钮），模态显示；内容行由调用方（画面页）往 ``body_layout``
+    （即基类 viewLayout）里加，标题已在这里放好。
+    """
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.titleLabel = SubtitleLabel("自动控光设置", self)
+        self.viewLayout.addWidget(self.titleLabel)
+        self.body_layout = self.viewLayout
+
+        self.widget.setMinimumWidth(520)
+        self.yesButton.setText("关闭")
+        self.cancelButton.hide()
+        # 基类构造完默认是显示状态，预设弹窗都是即建即 exec 才没暴露；
+        # 我们这个在页面构建时就创建，必须先藏起来，exec 时再显示。
+        self.hide()
+
+    def show_centered(self):
+        # 模态执行：点底部「关闭」、按 Esc 或点遮罩即结束，与预设弹窗一致。
+        self.exec()
+
+
 class LoadingSpinner(QWidget):
     def __init__(self, parent=None):
         super().__init__(parent)

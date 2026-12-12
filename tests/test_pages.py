@@ -231,6 +231,47 @@ class PageContractTests(unittest.TestCase):
         window.deleteLater()
         _qt_application.processEvents()
 
+    def test_ld_auto_dialog_opens_as_popup(self):
+        from PyQt6.QtCore import QTimer
+
+        from mimonitor_toolbox.main_window import App
+
+        with mock.patch.object(App, "register_global_hotkeys"), \
+                mock.patch.object(App, "setup_tray"), \
+                mock.patch.object(App, "_auto_connect_on_startup"):
+            window = App()
+
+        # 分区控光设置已从工具页移到画面页精密控光行的模态弹窗里，
+        # 样式与预设选项弹窗一致（开关行 + 底部关闭按钮）。
+        self.assertEqual(window.ld_auto_settings_btn.text(), "自动控光设置")
+        self.assertEqual(window.ld_memory_title_label.text(), "HDR/SDR 分区控光记忆")
+        self.assertEqual(
+            window.ld_device_title_label.text(),
+            "托管到显示器端（支持其他信源 & 关软件生效）")
+        self.assertIn("jar 状态", window.ld_jar_status_label.text())
+        self.assertFalse(hasattr(window, "ld_jar_config_label"))
+        self.assertFalse(hasattr(window, "ld_segmented"))
+
+        window.show()
+        _qt_application.processEvents()
+        self.assertFalse(window.ld_auto_dialog.isVisible())
+        seen_visible = []
+
+        def _close_from_inside():
+            seen_visible.append(window.ld_auto_dialog.isVisible())
+            window.ld_auto_dialog.yesButton.click()
+
+        # 模态 exec 期间用定时器从弹窗内部点「关闭」结束它
+        QTimer.singleShot(0, _close_from_inside)
+        window.ld_auto_settings_btn.click()
+        _qt_application.processEvents()
+        self.assertEqual(seen_visible, [True])
+        self.assertFalse(window.ld_auto_dialog.isVisible())
+
+        window._cleanup_done = True
+        window.deleteLater()
+        _qt_application.processEvents()
+
     def test_crosshair_toggle_lives_in_tools_page_and_defaults_on(self):
         """准星联动开关放在软件设置页（不在游戏页），且默认开启。"""
         from mimonitor_toolbox import display_features
@@ -435,7 +476,7 @@ class CountdownSettingsUiTests(TrayTestBase):
         options = [window.hdr_target_combo.itemText(i)
                    for i in range(window.hdr_target_combo.count())]
         self.assertEqual(options[0], "自动识别")
-        self.assertEqual(window.chk_hdr_local_dimming_memory.text(), "HDR/SDR 分区控光记忆")
+        self.assertEqual(window.ld_memory_title_label.text(), "HDR/SDR 分区控光记忆")
         self.assertEqual(window.chk_freesync_mode_memory.text(), "FreeSync Pro 模式记忆")
 
     def test_stale_target_display_shows_a_plain_disconnected_item(self):

@@ -6,6 +6,12 @@ __pycache__/
 .mypy_cache/
 *.egg-info/
 
+# ── uv 虚拟环境（本地，不入库）──
+/.venv/
+
+# ── 本地启动脚本（依赖本机 .venv 路径，不入库）──
+/run.bat
+
 # ── 构建产物 ──
 /build/
 /dist/
