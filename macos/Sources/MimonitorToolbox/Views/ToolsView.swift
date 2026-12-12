@@ -177,7 +177,7 @@ struct ToolsView: View {
                         set: { state.toggleHdrMemoryOnDevice($0) }
                     ))
                     Text("开启时把当前 SDR/HDR 两套值同步到显示器，之后由 jar 按信号自动套用，"
-                         "两者学习的档位都会同步回来；重启/深待机后需重新打开软件拉起。")
+                         + "两者学习的档位都会同步回来；重启/深待机后需重新打开软件拉起。")
                         .font(.caption).foregroundColor(.secondary)
                     Text(state.hdrMemoryStatusText).font(.callout).foregroundColor(.secondary)
                     Text(state.ldJarStatusText).font(.callout).foregroundColor(.secondary)

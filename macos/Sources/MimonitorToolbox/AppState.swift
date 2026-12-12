@@ -3175,7 +3175,7 @@ final class AppState: ObservableObject {
         log("HDR/SDR 分区控光记忆: \(enabled ? "开启" : "关闭")")
         if enabled && hdrMemoryOnDevice {
             // 托管中开启总开关：把当前两套值同步给设备并拉起 daemon。
-            pushLdStateToDevice(ensureDaemon: true, bucketValues: localDimmingMemory())
+            pushLdStateToDevice(bucketValues: localDimmingMemory(), ensureDaemon: true)
         }
         if !enabled && hdrMemoryOnDevice {
             pushLdStateToDevice(enabled: false)
@@ -3195,7 +3195,7 @@ final class AppState: ObservableObject {
         }
         if onDevice {
             log("HDR/SDR 分区控光记忆: 改由显示器端运行（软件关闭后仍生效）")
-            pushLdStateToDevice(ensureDaemon: true, bucketValues: localDimmingMemory())
+            pushLdStateToDevice(bucketValues: localDimmingMemory(), ensureDaemon: true)
         } else {
             log("HDR/SDR 分区控光记忆: 改由电脑端运行")
             // 先关掉设备端执行权，避免 jar 与本机轮询双写。
