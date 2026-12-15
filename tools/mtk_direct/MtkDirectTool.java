@@ -100,6 +100,7 @@ public class MtkDirectTool {
 
     private static Context sContext;
     private static ContentResolver sResolver;
+    private static ContentResolver sPutResolver;
     private static boolean sResolverGetBroken = false;
     private static boolean sResolverPutBroken = false;
     private static boolean sSendBroadcastBroken = false;
@@ -1041,12 +1042,67 @@ public class MtkDirectTool {
         }
     }
 
+    private static Object sSettingsProvider;
+    private static Object sSettingsAttrSource;
+
+    private static boolean putGlobalSettingViaProvider(String key, String value) {
+        try {
+            if (sSettingsProvider == null) {
+                Class<?> amClass = Class.forName("android.app.ActivityManager");
+                Object am = amClass.getMethod("getService").invoke(null);
+                Class<?> binderClass = Class.forName("android.os.Binder");
+                Object token = binderClass.getDeclaredConstructor().newInstance();
+                Class<?> iBinderClass = Class.forName("android.os.IBinder");
+                Object holder = am.getClass()
+                        .getMethod("getContentProviderExternal", String.class, int.class, iBinderClass, String.class)
+                        .invoke(am, "settings", 0, token, "MtkDirectTool");
+                if (holder == null) {
+                    ldAppendLog("putGlobalSettingViaProvider: holder is null");
+                    return false;
+                }
+                sSettingsProvider = holder.getClass().getField("provider").get(holder);
+                if (sSettingsProvider == null) {
+                    ldAppendLog("putGlobalSettingViaProvider: provider is null");
+                    return false;
+                }
+                Class<?> builderClass = Class.forName("android.content.AttributionSource$Builder");
+                Object builder = builderClass.getDeclaredConstructor(int.class).newInstance(Process.myUid());
+                builderClass.getMethod("setPackageName", String.class).invoke(builder, "android");
+                sSettingsAttrSource = builderClass.getMethod("build").invoke(builder);
+            }
+            Class<?> bundleClass = Class.forName("android.os.Bundle");
+            Object extras = bundleClass.getDeclaredConstructor().newInstance();
+            bundleClass.getMethod("putString", String.class, String.class).invoke(extras, "value", value);
+            Class<?> attrClass = Class.forName("android.content.AttributionSource");
+            sSettingsProvider.getClass()
+                    .getMethod("call", attrClass, String.class, String.class, String.class, bundleClass)
+                    .invoke(sSettingsProvider, sSettingsAttrSource, "settings", "PUT_global", key, extras);
+            return true;
+        } catch (Throwable t) {
+            sSettingsProvider = null;
+            ldAppendLog("putGlobalSettingViaProvider failed: "
+                    + t.getClass().getSimpleName() + ":" + sanitizeSingleLine(String.valueOf(t.getMessage()))
+                    + (t.getCause() != null ? " cause=" + t.getCause().getClass().getSimpleName() + ":" + sanitizeSingleLine(String.valueOf(t.getCause().getMessage())) : ""));
+            return false;
+        }
+    }
+
     private static void putGlobalSetting(String key, String value) throws SecurityException {
         ensureContext();
+        if (sPutResolver != null) {
+            try {
+                if (Settings.Global.putString(sPutResolver, key, value)) {
+                    return;
+                }
+            } catch (Throwable ignored) {
+                sPutResolver = null;
+            }
+        }
         if (sResolver != null && !sResolverPutBroken) {
             try {
                 boolean ok = Settings.Global.putString(sResolver, key, value);
                 if (ok) {
+                    sPutResolver = sResolver;
                     return;
                 }
                 sResolverPutBroken = true;
@@ -1054,11 +1110,10 @@ public class MtkDirectTool {
                 sResolverPutBroken = true;
             }
         }
-        // The app_process context can read Settings.Global but is denied
-        // putString on this firmware (observed: put=0 in the daemon PING).
-        // Fall back to the settings CLI, which runs with shell privileges
-        // inherited from ProcessBuilder and works (same fallback the read
-        // path already uses).
+        if (putGlobalSettingViaProvider(key, value)) {
+            return;
+        }
+        // Fall back to the settings CLI (works when running as shell uid 2000).
         try {
             putGlobalSettingViaCli(key, value);
         } catch (Throwable t) {
@@ -1761,10 +1816,16 @@ public class MtkDirectTool {
             }
             sLdSuppressLearnUntil = System.currentTimeMillis() + LD_SUPPRESS_MS;
             int ret = setJniValue(LD_JNI_KEY, target, 3);
-            // Settings.Global mirrors are intentionally not written here:
-            // this process cannot putSettings on this firmware (see
-            // LD_STATE_FILE note). The JNI register is authoritative and
-            // the desktop app reads it back via batchGet in daemon mode.
+            // Sync Settings.Global so the monitor's native OSD menu stays
+            // consistent with the hardware register.
+            String valStr = String.valueOf(target);
+            try {
+                putGlobalSetting("picture_local_dimming", valStr);
+                putGlobalSetting("tv_picture_video_local_dimming", valStr);
+            } catch (Throwable t) {
+                ldAppendLog("apply sync settings failed: "
+                        + sanitizeSingleLine(String.valueOf(t.getMessage())));
+            }
             ldAppendLog("applied bucket=" + bucket + " from=" + current
                     + " to=" + target + " ret=" + ret);
         } catch (Throwable t) {
