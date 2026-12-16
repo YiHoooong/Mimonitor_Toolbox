@@ -2671,6 +2671,11 @@ class DisplayFeatureRegressionFixTests(unittest.TestCase):
                 if fail_adb:
                     raise RuntimeError("adb refresh failed")
 
+            def refresh_game_ui(self, check=False):
+                calls.append(("refresh_game_ui", check))
+                if fail_adb:
+                    raise RuntimeError("adb refresh_game_ui failed")
+
             def media_muted(self, check=False):
                 calls.append(("media_muted", check))
                 return False
@@ -3016,11 +3021,11 @@ class DisplayFeatureRegressionFixTests(unittest.TestCase):
         # 1) atmosphere_illumination tray_entry_value 含 +1 ui_offset
         self.assertEqual(host.tray_entry_value("atmosphere_illumination"), 1)
 
-        # 2) _set_game_feature(retrigger_game_mode=True) 保留 25 子模式，而非写死 10
-        with mock.patch.object(display_features.time, "sleep"):
-            host._set_game_feature("front_sight_index", 3, "准星: 3", retrigger_game_mode=True)
-        self.assertIn(("put", "picture_mode", "25", True), calls)
+        # 2) _set_game_feature(retrigger_game_mode=True) 走零闪屏 refresh_game_ui，不再切换 picture_mode
+        host._set_game_feature("front_sight_index", 3, "准星: 3", retrigger_game_mode=True)
+        self.assertIn(("refresh_game_ui", True), calls)
         self.assertNotIn(("put", "picture_mode", "10", True), calls)
+        self.assertNotIn(("put", "picture_mode", "14", True), calls)
 
         # 3) _fs 取消确认或 ADB 失败时不落盘 crosshair_memory
         settings = {"crosshair_game_mode_only": True, "crosshair_memory": 2}
