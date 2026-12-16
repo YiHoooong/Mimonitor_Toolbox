@@ -1072,6 +1072,8 @@ class Adb:
             return f"SLEEP {max(0, int(op[1]))}"
         if kind == "REFRESH_PQ":
             return "REFRESH_PQ"
+        if kind == "REFRESH_GAME_UI":
+            return "REFRESH_GAME_UI"
         if kind == "SET_SOURCE":
             return f"SET_SOURCE {int(op[1])}"
         raise ValueError(f"Unsupported batch op: {op!r}")
@@ -1233,6 +1235,8 @@ class Adb:
             return ""
         if kind == "REFRESH_PQ":
             return self._adb_refresh_pq(check=check)
+        if kind == "REFRESH_GAME_UI":
+            return self._adb_refresh_game_ui(check=check)
         if kind == "SET_SOURCE":
             return self._adb_set_input_source(op[1], check=check)
         return ""
@@ -2051,6 +2055,25 @@ class Adb:
                 _adb_log("refresh_pq (daemon)")
                 return ""
         return self._adb_refresh_pq(check=check)
+
+    def _adb_refresh_game_ui(self, check=False):
+        self._note_local_write()
+        _adb_log("refresh_game_ui")
+        res = self.shell("am broadcast -a mitv.picture.change.picmode", check=check)
+        self._note_local_write()
+        return res
+
+    def refresh_game_ui(self, check=False):
+        if self.is_daemon_mode():
+            if self._batch_depth > 0:
+                _adb_log("refresh_game_ui (batch)")
+                self._queue_batch_op(("REFRESH_GAME_UI",), check=check)
+                return ""
+            ok, _, _ = self.daemon_batch([("REFRESH_GAME_UI",)], check=False)
+            if ok:
+                _adb_log("refresh_game_ui (daemon)")
+                return ""
+        return self._adb_refresh_game_ui(check=check)
     def get_model(self):
         m = self.shell("getprop ro.product.model")
         _adb_log(f"get_model => {m}")

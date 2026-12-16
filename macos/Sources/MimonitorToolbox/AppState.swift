@@ -2274,17 +2274,8 @@ final class AppState: ObservableObject {
         runBackground {
             var updated = false
             try? self.adb.batchWrites {
-                let mode = self.adb.settingsGet("picture_mode").trimmingCharacters(in: .whitespacesAndNewlines)
                 self.adb.settingsPut("front_sight_index", String(value))
-                // 游戏模式下重触发让准星生效，同时保留当前游戏模式/HDR子模式值
-                if RegisterMap.isGamePictureMode(mode), !mode.isEmpty {
-                    let bounceMode = RegisterMap.isHdrToneMappingPictureMode(mode) ? "18" : "14"
-                    self.adb.settingsPut("picture_mode", bounceMode)
-                    self.adb.batchSleep(500)
-                    self.adb.settingsPut("picture_mode", mode)
-                } else {
-                    self.adb.refreshPq()
-                }
+                self.adb.refreshGameUi()
                 updated = true
             }
             DispatchQueue.main.async {
@@ -3494,7 +3485,7 @@ final class AppState: ObservableObject {
         runBackground {
             try? self.adb.batchWrites {
                 self.adb.settingsPut("front_sight_index", String(value))
-                self.adb.refreshPq()
+                self.adb.refreshGameUi()
             }
             DispatchQueue.main.async {
                 self.crosshairReconcileBusy = false

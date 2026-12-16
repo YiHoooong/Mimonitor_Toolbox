@@ -46,6 +46,7 @@ enum DaemonBatchOp: Equatable {
     case key(code: String)
     case sleep(ms: Int)
     case refreshPq
+    case refreshGameUi
 }
 
 private final class LockedDataBox: @unchecked Sendable {
@@ -1433,6 +1434,8 @@ final class AdbClient {
             return "SLEEP \(max(0, ms))"
         case .refreshPq:
             return "REFRESH_PQ"
+        case .refreshGameUi:
+            return "REFRESH_GAME_UI"
         }
     }
 
@@ -1733,6 +1736,9 @@ final class AdbClient {
             Thread.sleep(forTimeInterval: Double(max(0, ms)) / 1000.0)
         case .refreshPq:
             let cmd = "am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7"
+            if check { _ = try checkedShell(cmd, target: serial) } else { _ = shell(cmd) }
+        case .refreshGameUi:
+            let cmd = "am broadcast -a mitv.picture.change.picmode"
             if check { _ = try checkedShell(cmd, target: serial) } else { _ = shell(cmd) }
         }
     }
@@ -2083,6 +2089,14 @@ final class AdbClient {
             return
         }
         shell("am broadcast -a com.xiaomi.mitv.action.PIC_MODE_CHANGED --ei picmode 7")
+    }
+
+    func refreshGameUi() {
+        if recordOrRun(.refreshGameUi) { return }
+        if isDaemonMode, let (ok, _, _) = try? daemonBatch([.refreshGameUi]), ok {
+            return
+        }
+        shell("am broadcast -a mitv.picture.change.picmode")
     }
 
     // MARK: - JNI / TvService

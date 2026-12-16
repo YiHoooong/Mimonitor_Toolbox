@@ -2000,7 +2000,7 @@ class DisplayFeaturesMixin:
         def operation():
             with self.adb.transaction():
                 self.adb.put("front_sight_index", str(value), check=True)
-                self.adb.refresh_pq(check=True)
+                self.adb.refresh_game_ui(check=True)
 
         def success():
             self.log(message)
@@ -2953,12 +2953,7 @@ class DisplayFeaturesMixin:
                 if switch_to_game:
                     self.adb.put("picture_mode", str(target_game_mode), check=True)
                 elif retrigger_game_mode and game_mode_active:
-                    self.adb.put("picture_mode", str(bounce_std_mode), check=True)
-                    if _is_daemon_adb(self.adb) and callable(getattr(self.adb, "batch_sleep", None)):
-                        self.adb.batch_sleep(500)
-                    else:
-                        time.sleep(0.5)
-                    self.adb.put("picture_mode", str(restore_game_mode), check=True)
+                    self.adb.refresh_game_ui(check=True)
                 else:
                     self.adb.refresh_pq(check=True)
 

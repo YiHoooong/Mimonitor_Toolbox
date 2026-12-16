@@ -52,6 +52,7 @@ public class MtkDirectTool {
     private static final String BSP_IFACE = "vendor.mi.hardware.bspmserver@2.0::IBspMServer";
     private static final String CONFIG_IFACE = "vendor.mi.hardware.bspmserver@2.0::IVendorConfig";
     private static final String PIC_MODE_CHANGED_ACTION = "com.xiaomi.mitv.action.PIC_MODE_CHANGED";
+    private static final String GAME_OVERLAY_REFRESH_ACTION = "mitv.picture.change.picmode";
 
     // Cached reflection handles (shared by CLI and resident daemon)
     private static ClassLoader sTvClassLoader;
@@ -1163,6 +1164,29 @@ public class MtkDirectTool {
                 "am", "broadcast", "-a", PIC_MODE_CHANGED_ACTION, "--ei", "picmode", "7");
     }
 
+    private static void refreshGameUi() throws Exception {
+        ensureContext();
+        if (sContext != null && !sSendBroadcastBroken) {
+            Intent intent = new Intent(GAME_OVERLAY_REFRESH_ACTION);
+            try {
+                Class<?> uhClass = Class.forName("android.os.UserHandle");
+                Object userAll = uhClass.getField("ALL").get(null);
+                Method sendAsUser = sContext.getClass().getMethod("sendBroadcastAsUser", Intent.class, uhClass);
+                sendAsUser.invoke(sContext, intent, userAll);
+                return;
+            } catch (Throwable asUserErr) {
+                try {
+                    sContext.sendBroadcast(intent);
+                    return;
+                } catch (SecurityException sendSec) {
+                    sSendBroadcastBroken = true;
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        execCommandAndReadFirstLine("am", "broadcast", "-a", GAME_OVERLAY_REFRESH_ACTION);
+    }
+
     private static String[] splitWhitespace(String line) {
         String trimmed = line == null ? "" : line.trim();
         if (trimmed.length() == 0) {
@@ -1395,6 +1419,9 @@ public class MtkDirectTool {
                     } else if ("REFRESH_PQ".equals(op)) {
                         refreshPq();
                         stepLines.add("STEP " + idx + " OK REFRESH_PQ");
+                    } else if ("REFRESH_GAME_UI".equals(op)) {
+                        refreshGameUi();
+                        stepLines.add("STEP " + idx + " OK REFRESH_GAME_UI");
                     } else if ("SET_SOURCE".equals(op) && parts.length >= 2) {
                         int sourceId = Integer.parseInt(parts[1]);
                         setInputSource(sourceId);
