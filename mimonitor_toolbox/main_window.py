@@ -292,10 +292,14 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
 
     def _tray_submenu_icon(self, entry_id):
         candidates = {
-            "picture_mode": "VIEW", "local_dimming": "BRIGHTNESS",
+            "picture_mode": "VIEW", "local_dimming": "TILES",
             "color_space": "PALETTE", "color_temp": "CONSTRACT",
-            "response_time": "SPEED_HIGH", "memc": "SPEED_HIGH", "freesync": "SYNC",
-            "input_source": "LINK", "sound_output": "VOLUME", "volume": "VOLUME", "backlight": "BRIGHTNESS",
+            "response_time": "SPEED_MEDIUM", "memc": "VIDEO", "freesync": "SYNC",
+            "crosshair": "ADD", "dynamic_crosshair": "GAME",
+            "sniper_scope": "ZOOM_IN", "sniper_scope_night": "QUIET_HOURS",
+            "mode_320": "SPEED_HIGH", "fps_counter": "MARKET",
+            "stopwatch": "STOP_WATCH", "game_timer": "RINGER",
+            "input_source": "LINK", "sound_output": "SPEAKERS", "volume": "VOLUME", "backlight": "BRIGHTNESS",
             "black_level": "PHOTO", "contrast": "CONSTRACT",
             "saturation": "PALETTE", "hue": "PALETTE",
             "sharpness": "ZOOM", "red_gain": "PALETTE",

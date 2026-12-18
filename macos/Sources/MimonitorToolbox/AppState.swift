@@ -3559,7 +3559,15 @@ final class AppState: ObservableObject {
         case "source":              return intValue("mitv.tvplayer.hdmi.last.source", default: -1)
         case "sound_output":        return intValue(RegisterMap.soundOutputKey, default: -1)
         case "volume":              return intValue("volume_music_speaker", default: -1)
+        case "crosshair":           return intValue("front_sight_index", default: -1)
+        case "dynamic_crosshair":   return intValue("mt_game_dynamic_ft", default: -1)
+        case "sniper_scope":        return intValue("mt_game_scope", default: -1)
+        case "sniper_scope_night":  return intValue("mt_game_scope_night", default: -1)
+        case "mode_320":            return intValue("mode_320", default: -1)
         case "freesync":            return intValue("freesync", default: -1)
+        case "fps_counter":         return intValue("monitor_menu_fps_counter", default: -1)
+        case "stopwatch":           return intValue("monitor_menu_stopwatch", default: -1)
+        case "game_timer":          return intValue("monitor_menu_timer", default: -1)
         case "light_sensor":        return intValue("tv_picture_light_sensor", default: -1)
         case "backlight":           return intValue("picture_backlight", default: -1)
         case "black_level":         return intValue("picture_brightness", default: -1)
@@ -3586,7 +3594,24 @@ final class AppState: ObservableObject {
         case "hdr_tone_mapping":    setHdrToneMapping(value)
         case "source":              setSource(value, skipIfAlreadyDisplayed: true)
         case "sound_output":        setSoundOutput(value)
+        case "crosshair":           setCrosshair(value)
+        case "dynamic_crosshair":
+            setGameFeature(key: "mt_game_dynamic_ft", value: value, message: "动态准星: \(value == 0 ? "关" : "开")")
+        case "sniper_scope":
+            let label = OptionLists.scope.first(where: { $0.value == value })?.label ?? "\(value)"
+            setGameFeature(key: "mt_game_scope", value: value, message: "狙击镜: \(label)")
+        case "sniper_scope_night":
+            setGameFeature(key: "mt_game_scope_night", value: value, message: "狙击镜夜视: \(value == 0 ? "关" : "开")")
+        case "mode_320":            setMode320(value == 1)
         case "freesync":            setFreesync(value == 1)
+        case "fps_counter":
+            let label = OptionLists.fpsCounter.first(where: { $0.value == value })?.label ?? "\(value)"
+            setGameFeature(key: "monitor_menu_fps_counter", value: value, message: "FPS: \(label)")
+        case "stopwatch":
+            setGameFeature(key: "monitor_menu_stopwatch", value: value, message: "秒表: \(value == 0 ? "关" : "开")")
+        case "game_timer":
+            let label = OptionLists.timer.first(where: { $0.value == value })?.label ?? "\(value)"
+            setGameFeature(key: "monitor_menu_timer", value: value, message: "定时器: \(label)")
         case "light_sensor":        setLightSensor(value == 1)
         case "light_mode":          setLightMode(value)
         default: break

@@ -59,10 +59,18 @@ enum MenuBarCatalog {
         ])),
         MenuBarEntry(id: "sound_output", label: "声音输出", kind: .options(OptionLists.soundOutput)),
         MenuBarEntry(id: "volume", label: "音量", kind: .stepper(min: 0, max: 100, step: 5)),
-        MenuBarEntry(id: "freesync", label: "FreeSync", kind: .options([
+        MenuBarEntry(id: "crosshair", label: "准星", kind: .options(OptionLists.crosshair)),
+        MenuBarEntry(id: "dynamic_crosshair", label: "动态准星", kind: .options(OptionLists.dynamicCrosshair)),
+        MenuBarEntry(id: "sniper_scope", label: "狙击镜", kind: .options(OptionLists.scope)),
+        MenuBarEntry(id: "sniper_scope_night", label: "狙击镜夜视", kind: .options(OptionLists.scopeNight)),
+        MenuBarEntry(id: "mode_320", label: "320Hz 竞技模式", kind: .options(OptionLists.mode320)),
+        MenuBarEntry(id: "freesync", label: "FreeSync Pro", kind: .options([
             Option(label: "关", value: 0),
             Option(label: "开", value: 1),
         ])),
+        MenuBarEntry(id: "fps_counter", label: "FPS 计数器", kind: .options(OptionLists.fpsCounter)),
+        MenuBarEntry(id: "stopwatch", label: "秒表", kind: .options(OptionLists.stopwatch)),
+        MenuBarEntry(id: "game_timer", label: "定时器", kind: .options(OptionLists.timer)),
         MenuBarEntry(id: "light_sensor", label: "自动调整亮度", kind: .options([
             Option(label: "关", value: 0),
             Option(label: "开", value: 1),

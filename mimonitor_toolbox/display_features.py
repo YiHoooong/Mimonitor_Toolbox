@@ -256,11 +256,59 @@ class DisplayFeaturesMixin:
                 "运动补偿",
                 lambda val, name: self._set_memc(val, name),
             ),
+            "crosshair": (
+                "front_sight_index",
+                [(0, "关"), (1, "1"), (2, "2"), (3, "3"), (4, "4"), (5, "5")],
+                "准星",
+                lambda val, name: self._fs(val),
+            ),
+            "dynamic_crosshair": (
+                "mt_game_dynamic_ft",
+                [(0, "关"), (1, "开")],
+                "动态准星",
+                lambda val, name: self._set_game_feature("mt_game_dynamic_ft", val, f"动态准星: {name}"),
+            ),
+            "sniper_scope": (
+                "mt_game_scope",
+                [(0, "关"), (1, "1.1x"), (3, "1.3x"), (5, "1.5x"), (7, "1.7x"), (10, "2.0x")],
+                "狙击镜",
+                lambda val, name: self._set_game_feature("mt_game_scope", val, f"狙击镜: {name}"),
+            ),
+            "sniper_scope_night": (
+                "mt_game_scope_night",
+                [(0, "关"), (1, "开")],
+                "狙击镜夜视",
+                lambda val, name: self._set_game_feature("mt_game_scope_night", val, f"狙击镜夜视: {name}"),
+            ),
+            "mode_320": (
+                "mode_320",
+                [(0, "关"), (1, "开")],
+                "320Hz 竞技模式",
+                lambda val, name: self._320(val == 1),
+            ),
             "freesync": (
                 "freesync",
                 [(0, "关"), (1, "开")],
-                "FreeSync",
+                "FreeSync Pro",
                 lambda val, name: self._fsync(val == 1)
+            ),
+            "fps_counter": (
+                "monitor_menu_fps_counter",
+                [(0, "关"), (1, "刷新率"), (2, "柱状图")],
+                "FPS 计数器",
+                lambda val, name: self._set("monitor_menu_fps_counter", val, f"FPS: {name}"),
+            ),
+            "stopwatch": (
+                "monitor_menu_stopwatch",
+                [(0, "关"), (1, "开")],
+                "秒表",
+                lambda val, name: self._set("monitor_menu_stopwatch", val, f"秒表: {name}"),
+            ),
+            "game_timer": (
+                "monitor_menu_timer",
+                [(0, "关"), (60, "1分钟"), (300, "5分钟"), (1800, "30分钟"), (3600, "60分钟")],
+                "定时器",
+                lambda val, name: self._set("monitor_menu_timer", val, f"定时器: {name}"),
             ),
             "input_source": (
                 "mitv.tvplayer.hdmi.last.source",
