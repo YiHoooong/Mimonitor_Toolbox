@@ -30,7 +30,9 @@ from .core import (
     is_hdr_tone_mapping_picture_mode,
     normalize_tray_preset_ids,
     parse_hdmi_edid_flags,
+    primary_picture_mode,
     read_hdmi_edid_and_freesync,
+    resolve_target_picture_mode,
     write_memc_value,
 )
 
@@ -247,8 +249,15 @@ def _apply_sound_output(adb, values):
 
 
 def preset_sound_output_label(preset_or_values):
-    """返回预设中的声音输出展示文本；旧预设未记录时返回 None。"""
-    values = preset_or_values.get("values") if isinstance(preset_or_values, dict) and "values" in preset_or_values else preset_or_values
+    """返回预设中的声音输出展示文本；旧预设未记录或未启用音频大项时返回 None。"""
+    if isinstance(preset_or_values, dict) and "values" in preset_or_values:
+        if "options" in preset_or_values and not normalize_preset_options(
+            preset_or_values.get("options")
+        ).get("audio", True):
+            return None
+        values = preset_or_values.get("values")
+    else:
+        values = preset_or_values
     if not isinstance(values, dict):
         return None
     has_val, _ = _has_sound_output(values)
@@ -624,6 +633,25 @@ def setting_option_group(setting_key):
     return _KEY_OPTION_GROUP.get(setting_key, "picture")
 
 
+def is_picture_setting_key(key):
+    """判断 settings 键是否属于「画面参数」大项。"""
+    return setting_option_group(key) == "picture"
+
+
+def split_preset_values(values):
+    """将预设键值拆分为 `(画面参数字典, 非画面共享参数字典)`。"""
+    if not isinstance(values, dict):
+        return {}, {}
+    picture_values = {}
+    shared_values = {}
+    for key, val in values.items():
+        if is_picture_setting_key(key):
+            picture_values[key] = val
+        else:
+            shared_values[key] = val
+    return picture_values, shared_values
+
+
 def default_preset_options():
     """默认全部大项都启用。"""
     return {group_id: True for group_id, _, _ in PRESET_OPTION_GROUPS}
@@ -650,6 +678,32 @@ def filter_values_by_preset_options(values, raw_options):
     }
 
 
+def filter_hdr_picture_values(values, raw_options=None):
+    """只保留 HDR 画面参数槽位键值；未启用「画面参数」大项时返回空字典。"""
+    if not isinstance(values, dict):
+        return {}
+    if not normalize_preset_options(raw_options).get("picture", True):
+        return {}
+    return {
+        key: val for key, val in values.items()
+        if is_picture_setting_key(key)
+    }
+
+
+def preset_picture_slot_summary(preset):
+    """返回预设的画面槽位保存状态 `(has_sdr_picture, has_hdr_picture)`（遵守 options）。"""
+    if not isinstance(preset, dict):
+        return False, False
+    opts = normalize_preset_options(preset.get("options"))
+    if not opts.get("picture", True):
+        return False, False
+    sdr_pic, _ = split_preset_values(
+        filter_values_by_preset_options(preset.get("values") or {}, opts)
+    )
+    hdr_pic = filter_hdr_picture_values(preset.get("hdr_values") or {}, opts)
+    return bool(sdr_pic), bool(hdr_pic)
+
+
 @dataclass
 class ApplyResult:
     applied: list = field(default_factory=list)
@@ -670,16 +724,101 @@ class ApplyResult:
         return "，".join(parts)
 
 
-def apply_preset(adb, values, on_item=None, options=None):
+def resolve_preset_picture_mode(values, *, is_hdr=False):
+    """按当前 SDR/HDR 信号态解析预设实际应写入的 picture_mode。"""
+    if not isinstance(values, dict) or "picture_mode" not in values:
+        return None
+    raw_mode = values.get("picture_mode")
+    if raw_mode is None or isinstance(raw_mode, (bool, float)):
+        return None
+    try:
+        mode_int = int(str(raw_mode).strip()) if isinstance(raw_mode, str) else int(raw_mode)
+    except (TypeError, ValueError):
+        return None
+    if is_hdr:
+        if is_hdr_tone_mapping_picture_mode(mode_int):
+            return mode_int
+        primary = primary_picture_mode(mode_int)
+        if primary is not None:
+            return resolve_target_picture_mode(primary, is_hdr=True)
+        return mode_int
+    if not is_hdr_tone_mapping_picture_mode(mode_int):
+        return mode_int
+    primary = primary_picture_mode(mode_int)
+    if primary is not None:
+        return resolve_target_picture_mode(primary, is_hdr=False)
+    return mode_int
+
+
+def compose_preset_values(preset, *, is_hdr=False, options=None):
+    """按当前 SDR/HDR 信号态对称组合预设实际应应用的键值字典。
+
+    - 共享的非画面项（同步/游戏工具/屏幕灯/音频）始终取自 `preset["values"]`；
+    - SDR 与 HDR 画面参数槽位严格对称隔离，互不灌入背光/控光等参数：
+      - HDR 态优先使用 `hdr_values`；若兼容旧版单槽 HDR 预设（`values` 中直接保存了
+        HDR `picture_mode` 且无 `hdr_values`），保留其全部画面项；否则若仅有 SDR 画面槽位，
+        仅将 `picture_mode` 路由到对应 HDR 模式；
+      - SDR 态优先使用 SDR 画面槽位（排除旧版单槽 HDR 预设）；若尚无 SDR 画面槽位，
+        仅从 `hdr_values`（或旧版 HDR 槽位）路由 `picture_mode` 回 SDR 主模式。
+    """
+    if not isinstance(preset, dict):
+        return {}
+    opts = normalize_preset_options(options if options is not None else preset.get("options"))
+    base = filter_values_by_preset_options(preset.get("values") or {}, opts)
+    sdr_pic, shared = split_preset_values(base)
+    hdr_pic = filter_hdr_picture_values(preset.get("hdr_values") or {}, opts)
+    legacy_hdr_in_values = (
+        bool(sdr_pic)
+        and not hdr_pic
+        and is_hdr_tone_mapping_picture_mode(sdr_pic.get("picture_mode"))
+    )
+    if is_hdr:
+        if hdr_pic:
+            return {**shared, **hdr_pic}
+        if legacy_hdr_in_values:
+            return {**shared, **sdr_pic}
+        if sdr_pic:
+            routed = resolve_preset_picture_mode(sdr_pic, is_hdr=True)
+            if routed is not None:
+                return {**shared, "picture_mode": routed}
+        return shared
+    if sdr_pic and not legacy_hdr_in_values:
+        return {**shared, **sdr_pic}
+    fallback_pic = hdr_pic or sdr_pic
+    if fallback_pic:
+        routed = resolve_preset_picture_mode(fallback_pic, is_hdr=False)
+        if routed is not None:
+            return {**shared, "picture_mode": routed}
+    return shared
+
+
+def apply_preset(adb, values, on_item=None, options=None, *, is_hdr=None):
     """按固定顺序把 `values` 逐项写进设备。
 
     单项失败**不中断**后续项（这是产品决定：尽量多写成功，最后汇报哪几项失败），
     所以每项的异常都收敛在它自己的边界上。注意 `adb` 调用内部仍是 check=True ——
     一项的写序列中途失败即整项判失败，不做半项的猜测性修补。
     若传入 `options`，未勾选的功能大项会在条件检查前直接跳过。
+    若传入 `is_hdr`（bool），会按当前 SDR/HDR 信号态对本次应用的 `picture_mode`
+    做路由（不修改调用方传入的 `values` 字典）。
     """
     result = ApplyResult()
     opts = normalize_preset_options(options) if options is not None else None
+    effective_values = values
+    if is_hdr is not None and isinstance(values, dict) and "picture_mode" in values:
+        routed_mode = resolve_preset_picture_mode(
+            values,
+            is_hdr=bool(is_hdr),
+        )
+        if routed_mode is not None:
+            effective_values = dict(values)
+            effective_values["picture_mode"] = routed_mode
+    pic_keys_present = (
+        {key for key in effective_values if is_picture_setting_key(key)}
+        if isinstance(effective_values, dict)
+        else set()
+    )
+    mode_only_picture = pic_keys_present == {"picture_mode"}
     is_daemon = (
         callable(getattr(adb, "is_daemon_mode", None))
         and adb.is_daemon_mode() is True
@@ -710,9 +849,15 @@ def apply_preset(adb, values, on_item=None, options=None):
                         if on_item:
                             on_item(item, "skipped", reason)
                         continue
+                if mode_only_picture and item_option_group(item.id) == "picture" and item.id != "picture_mode":
+                    reason = "当前信号态尚未保存其它画面参数，仅切换画面模式"
+                    result.skipped.append((item.label, reason))
+                    if on_item:
+                        on_item(item, "skipped", reason)
+                    continue
                 if item.condition is not None:
                     try:
-                        should_apply, reason = item.condition(values)
+                        should_apply, reason = item.condition(effective_values)
                     except Exception as exc:
                         reason = f"条件判断失败：{exc}"
                         result.skipped.append((item.label, reason))
@@ -725,7 +870,7 @@ def apply_preset(adb, values, on_item=None, options=None):
                             on_item(item, "skipped", reason)
                         continue
                 try:
-                    item.apply(adb, values)
+                    item.apply(adb, effective_values)
                 except Exception as exc:
                     result.failed.append((item.label, str(exc)))
                     if on_item:

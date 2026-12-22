@@ -51,6 +51,7 @@ from .core import (
     update_settings,
 )
 from .network_scan import enumerate_windows_adapter_addresses
+from . import presets as _presets_module
 from .presets import (
     BASELINE_PRESET_ID,
     PRESET_OPTION_GROUPS,
@@ -62,6 +63,7 @@ from .presets import (
     normalize_preset_options,
     normalize_tray_preset_ids,
     preset_sound_output_label,
+    setting_option_group,
     unique_name,
 )
 from .windows import list_windows_displays
@@ -96,6 +98,20 @@ TRAY_VISIBLE_ROWS = 8
 # 关掉「快捷键松手后生效」开关时，倒计时时长那一行降到这个透明度
 # （对齐 macOS 版 ToolsView 的 .opacity(0.4)）
 COUNTDOWN_DISABLED_OPACITY = 0.4
+
+
+def _filter_hdr_picture_values(raw_hdr_values, options):
+    """过滤预设中的 HDR 画面参数；若 `picture` 大项关闭或格式无效则返回空字典。"""
+    fn = getattr(_presets_module, "filter_hdr_picture_values", None)
+    if callable(fn):
+        return fn(raw_hdr_values, options)
+    if not options.get("picture", True) or not isinstance(raw_hdr_values, dict):
+        return {}
+    return {
+        key: val
+        for key, val in raw_hdr_values.items()
+        if setting_option_group(key) == "picture"
+    }
 
 
 class PagesMixin:
@@ -376,6 +392,46 @@ class PagesMixin:
         self.light_sensor_switch.checkedChanged.connect(self._set_light_sensor)
         h.addWidget(self.light_sensor_switch)
         lf_layout.addLayout(h)
+
+        # Windows HDR 切换时跟随当前模式组（标准 14↔18 / 游戏 10↔16 / 电影 9↔17）
+        lf_layout.addSpacing(4)
+        hdr_follow_sep = QFrame(lf)
+        hdr_follow_sep.setFixedHeight(1)
+        hdr_follow_sep.setStyleSheet(
+            "background-color: rgba(127, 127, 127, 60); border: none;"
+        )
+        lf_layout.addWidget(hdr_follow_sep)
+        lf_layout.addSpacing(4)
+
+        hdr_follow_row = QHBoxLayout()
+        hdr_follow_row.setSpacing(12)
+        hdr_follow_text = QVBoxLayout()
+        hdr_follow_text.setSpacing(2)
+        self.hdr_picture_mode_follow_title_label = BodyLabel("HDR 切换时保持当前画面模式", lf)
+        hdr_follow_desc = CaptionLabel(
+            "开关 HDR 时自动保持对应的画面模式（标准、游戏、电影），避免显示器跳回上次使用的 HDR 模式。",
+            lf,
+        )
+        hdr_follow_desc.setTextColor(QColor(120, 120, 120), QColor(255, 255, 255, 140))
+        hdr_follow_desc.setWordWrap(True)
+        hdr_follow_text.addWidget(self.hdr_picture_mode_follow_title_label)
+        hdr_follow_text.addWidget(hdr_follow_desc)
+
+        self.chk_hdr_picture_mode_follow = SwitchButton(lf)
+        self.chk_hdr_picture_mode_follow.setOnText("开")
+        self.chk_hdr_picture_mode_follow.setOffText("关")
+        self.chk_hdr_picture_mode_follow.setChecked(
+            bool(load_settings().get("hdr_picture_mode_follow_enabled", False))
+        )
+        self.chk_hdr_picture_mode_follow.checkedChanged.connect(
+            lambda checked: self._toggle_hdr_picture_mode_follow(checked)
+        )
+        hdr_follow_row.addLayout(hdr_follow_text, 1)
+        hdr_follow_row.addWidget(
+            self.chk_hdr_picture_mode_follow, 0, Qt.AlignmentFlag.AlignVCenter
+        )
+        lf_layout.addLayout(hdr_follow_row)
+
         layout.addWidget(lf)
 
         # Sliders（背光硬件不可置 0，最小仍为 1，视觉刻度按 0..100 绘制以保证 50 等刻度与下方滑条对齐）
@@ -964,10 +1020,16 @@ class PagesMixin:
             # 被摘掉的卡片仍是可见的子控件，停在上一轮的位置上，于是每次重建
             # 都会在旧卡片上面再叠一层（表现为重影、错位的按钮）。必须显式销毁。
             self._destroy_preset_cards(host)
-            flow.addWidget(self._make_baseline_card(host, active_id is None))
+            cards = []
+            baseline_card = self._make_baseline_card(host, active_id is None)
+            flow.addWidget(baseline_card)
+            cards.append(baseline_card)
             for preset in self._preset_list():
-                flow.addWidget(self._make_preset_card(
-                    preset, host, preset.get("id") == active_id))
+                card = self._make_preset_card(
+                    preset, host, preset.get("id") == active_id)
+                flow.addWidget(card)
+                cards.append(card)
+            self._preset_cards = cards
             add_card = AddPresetCard(host)
             add_card.clicked.connect(self._preset_add)
             flow.addWidget(add_card)
@@ -1013,7 +1075,10 @@ class PagesMixin:
         没有快照（还没套过预设）时按钮置灰。
         """
         snapshot = load_settings().get("preset_snapshot")
-        has_snapshot = bool(isinstance(snapshot, dict) and snapshot.get("values"))
+        has_snapshot = bool(
+            isinstance(snapshot, dict)
+            and (snapshot.get("values") or snapshot.get("hdr_values"))
+        )
         caption = "不使用任何预设"
         card = PresetCard(BASELINE_PRESET_ID, "无预设", caption, parent,
                           apply_enabled=has_snapshot or not active, editable=False,
@@ -1035,7 +1100,9 @@ class PagesMixin:
         preset_id = preset.get("id")
         options = normalize_preset_options(preset.get("options"))
         values = filter_values_by_preset_options(preset.get("values") or {}, options)
-        caption = f"{len(values)} 项设置"
+        hdr_pic = _filter_hdr_picture_values(preset.get("hdr_values") or {}, options)
+        item_count = len(set(values) | set(hdr_pic))
+        caption = f"{item_count} 项设置"
         enabled_groups = sum(1 for v in options.values() if v)
         if enabled_groups < len(PRESET_OPTION_GROUPS):
             caption = f"{caption} · 已选 {enabled_groups}/{len(PRESET_OPTION_GROUPS)} 类"
@@ -1052,20 +1119,43 @@ class PagesMixin:
         card.tray_toggled.connect(self._preset_toggle_tray)
         return card
 
+    def _preset_sync_tray_switches(self, presets=None, tray_ids=None):
+        """就地更新现有预设卡片的「在托盘显示」开关，不销毁重建卡片。"""
+        preset_list = self._preset_list() if presets is None else presets
+        enabled_ids = self._tray_preset_ids(preset_list) if tray_ids is None else tray_ids
+        cards = list(getattr(self, "_preset_cards", ()))
+        if not cards:
+            host = getattr(self, "preset_flow_host", None)
+            if host is not None:
+                flow = host.flow()
+                for idx in range(flow.count()):
+                    widget = flow.itemAt(idx).widget()
+                    if isinstance(widget, PresetCard):
+                        cards.append(widget)
+        for card in cards:
+            opts = self._tray_card_options(
+                card.preset_id, presets=preset_list, tray_ids=enabled_ids
+            )
+            card.set_tray_state(
+                in_tray=opts["in_tray"],
+                tray_toggle_enabled=opts["tray_toggle_enabled"],
+                tray_tooltip=opts["tray_tooltip"],
+            )
+
     def _preset_toggle_tray(self, preset_id, enabled):
         presets = self._preset_list()
         tray_ids = self._tray_preset_ids(presets)
         if enabled:
             if not can_enable_tray_preset(preset_id, tray_ids, presets):
                 self.log(f"托盘最多添加 {TRAY_PRESET_LIMIT} 个预设")
-                self._preset_sync()
+                self._preset_sync_tray_switches(presets=presets, tray_ids=tray_ids)
                 return
             if preset_id not in tray_ids:
                 tray_ids.append(preset_id)
         else:
             tray_ids = [item for item in tray_ids if item != preset_id]
         update_settings({"tray_presets": tray_ids})
-        self._preset_sync()
+        self._preset_sync_tray_switches(presets=presets, tray_ids=tray_ids)
 
     @staticmethod
     def _task_time(task, key, fallback):
@@ -1140,24 +1230,28 @@ class PagesMixin:
 
 
     def _sync_memory_toggle_availability(self):
-        """有预设生效时两个「记忆」暂停：开关置灰、文案追加括号说明并附 tooltip。
+        """有预设生效时记忆与 HDR 跟随暂停：开关置灰、文案追加括号说明并附 tooltip。
 
         不只是"不能点"——要让人知道为什么。预设和记忆本来就在管同一件事。
         """
         suspended = bool(self.active_preset_id())
         suffix = "（当前已使用预设，不允许启用记忆）" if suspended else ""
+        title_label_attrs = {
+            "chk_hdr_local_dimming_memory": "ld_memory_title_label",
+            "chk_hdr_picture_mode_follow": "hdr_picture_mode_follow_title_label",
+        }
         for attr, base_label in (
             ("chk_hdr_local_dimming_memory", "HDR/SDR 分区控光记忆"),
+            ("chk_hdr_picture_mode_follow", "HDR 切换时保持当前画面模式"),
             ("chk_freesync_mode_memory", "FreeSync Pro 模式记忆"),
         ):
             checkbox = getattr(self, attr, None)
             if checkbox is None:
                 continue
             checkbox.setEnabled(not suspended)
-            # 分区控光记忆已是弹窗里的开关行：后缀加在标题标签上，
-            # 不能往 SwitchButton 上 setText（那是开关的开/关文字）。
-            title_label = getattr(self, "ld_memory_title_label", None) \
-                if attr == "chk_hdr_local_dimming_memory" else None
+            # SwitchButton 的 setText 是开/关文字，不能直接覆盖，后缀加在标题标签上。
+            title_attr = title_label_attrs.get(attr)
+            title_label = getattr(self, title_attr, None) if title_attr else None
             if title_label is not None:
                 title_label.setText(f"{base_label}{suffix}")
             else:
@@ -1313,8 +1407,14 @@ class PagesMixin:
         if preset is None:
             return
         name = preset.get("name") or preset_id
+        was_active = self.active_preset_id() == preset_id
         users = [t for t in self._auto_task_list() if t.get("preset_id") == preset_id]
-        extra = f"\n\n有 {len(users)} 个自动任务在引用它，删除后那些任务不会再生效。" if users else ""
+        notes = []
+        if was_active and self.has_preset_snapshot() and getattr(self, "adb_connected", False):
+            notes.append("该预设当前正在使用，删除后将自动恢复为「无预设」状态。")
+        if users:
+            notes.append(f"有 {len(users)} 个自动任务在引用它，删除后那些任务不会再生效。")
+        extra = "".join(f"\n\n{note}" for note in notes)
         box = MessageBox("删除预设", f"确定删除预设「{name}」吗？{extra}", self)
         try:
             accepted = box.exec()
@@ -1322,10 +1422,14 @@ class PagesMixin:
             box.deleteLater()
         if not accepted:
             return
+        deleter = getattr(self, "delete_preset_by_id", None)
+        if callable(deleter):
+            deleter(preset_id)
+            return
         presets = [p for p in self._preset_list() if p.get("id") != preset_id]
         tray_ids = [i for i in self._tray_preset_ids(presets) if i != preset_id]
         changes = {"presets": presets, "tray_presets": tray_ids}
-        if self.active_preset_id() == preset_id:
+        if was_active:
             changes["active_preset_id"] = None
         update_settings(changes)
         self.log(f"已删除预设「{name}」")

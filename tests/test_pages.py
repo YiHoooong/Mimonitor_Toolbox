@@ -59,6 +59,7 @@ class TrayTestBase(unittest.TestCase):
         # 之前还会响 —— 实测会漏进 test_runtime 的进程计数里（那边统计整个窗口期
         # 内的所有 Popen 调用，多出几次就断言失败）。
         for name in ("adb_keepalive_timer", "adb_server_monitor_timer", "hdr_memory_timer",
+                     "_hdr_mode_follow_timer", "_hdr_preset_slot_timer",
                      "_auto_task_timer", "_preset_sync_timer"):
             timer = getattr(window, name, None)
             if timer is not None:
@@ -353,6 +354,7 @@ class CountdownSettingsUiTests(TrayTestBase):
             return
         window._cleanup_done = True
         for name in ("adb_keepalive_timer", "adb_server_monitor_timer", "hdr_memory_timer",
+                     "_hdr_mode_follow_timer", "_hdr_preset_slot_timer",
                      "_auto_task_timer", "_preset_sync_timer"):
             timer = getattr(window, name, None)
             if timer is not None:
@@ -1358,12 +1360,25 @@ class PresetAndTaskPageTests(TrayTestBase):
         saved = []
         opts = {"picture": True, "display_sync": False, "game_tools": True, "screen_light": False, "audio": True}
         with mock.patch.object(pages_module, "PresetOptionsDialog") as dialog, \
-                mock.patch.object(window, "update_preset_options",
-                                  side_effect=lambda pid, o: saved.append((pid, o))):
+                mock.patch.object(
+                    window,
+                    "update_preset_options",
+                    side_effect=lambda pid, o: saved.append((pid, o)),
+                ):
             dialog.return_value.exec.return_value = True
             dialog.return_value.options.return_value = opts
             self._card_id(window, "p1").options_requested.emit("p1")
+        dialog.assert_called_once_with("A", None, window)
         self.assertEqual(saved, [("p1", opts)])
+
+        # 取消时不调用 update_preset_options，且仍释放对话框
+        saved.clear()
+        with mock.patch.object(pages_module, "PresetOptionsDialog") as dialog_cancel, \
+                mock.patch.object(window, "update_preset_options") as upd_cancel:
+            dialog_cancel.return_value.exec.return_value = False
+            self._card_id(window, "p1").options_requested.emit("p1")
+        upd_cancel.assert_not_called()
+        dialog_cancel.return_value.deleteLater.assert_called_once()
 
     def test_preset_options_dialog_and_merged_notice_behavior(self):
         from mimonitor_toolbox import main_window as main_window_module, widgets
@@ -1371,6 +1386,7 @@ class PresetAndTaskPageTests(TrayTestBase):
         parent = self._window({})
         dlg = widgets.PresetOptionsDialog("测试", None, parent)
         self.assertIn("屏幕灯", [lbl.text() for lbl in dlg.findChildren(widgets.BodyLabel)])
+        self.assertFalse(hasattr(dlg, "hdr_mode_combo"))
         self.assertTrue(dlg.yesButton.isEnabled())
         for sw in dlg._switches.values():
             sw.setChecked(False)
@@ -1519,6 +1535,84 @@ class PresetAndTaskPageTests(TrayTestBase):
         self.assertTrue(window.has_preset_snapshot())
         window._preset_restore_baseline()
         self.assertEqual(applied, [{"picture_mode": 9}])
+
+    def test_deleting_active_preset_while_connected_warns_and_auto_restores_snapshot(self):
+        from mimonitor_toolbox import pages as pages_module
+
+        settings = {
+            "presets": [
+                {"id": "p1", "name": "当前", "values": {"picture_mode": 10}},
+                {"id": "p2", "name": "其他", "values": {"picture_mode": 9}},
+            ],
+            "active_preset_id": "p1",
+            "preset_snapshot": {
+                "source": "当前",
+                "values": {"picture_mode": 14, "picture_backlight": 45, "volume_music_speaker": 30},
+                "hdr_values": {"picture_mode": 18, "picture_backlight": 96},
+            },
+            "auto_tasks": [{"id": "t1", "start": "08:00", "end": "10:00", "preset_id": "p1"}],
+        }
+        window = self._window(settings)
+        window.adb_connected = True
+        window._hdr_windows_state = True
+        applied = []
+
+        def fake_apply(values, label, before_apply=None, on_finished=None, quiet=False, is_hdr=None):
+            applied.append((dict(values), label, is_hdr))
+            if on_finished is not None:
+                on_finished(True)
+
+        window._apply_picture_values = fake_apply
+
+        # 1) 删除非当前预设：弹窗不含自动恢复提示，确认后不回滚、保持当前激活预设与指示条
+        with mock.patch.object(pages_module, "MessageBox") as box_inactive:
+            box_inactive.return_value.exec.return_value = True
+            window._preset_delete("p2")
+        self.assertNotIn("自动恢复为「无预设」", box_inactive.call_args.args[1])
+        self.assertEqual(settings["active_preset_id"], "p1")
+        self.assertEqual(applied, [])
+
+        # 2) 取消删除当前激活预设：保留预设，不触发回滚
+        with mock.patch.object(pages_module, "MessageBox") as box_cancel:
+            box_cancel.return_value.exec.return_value = False
+            window._preset_delete("p1")
+        prompt = box_cancel.call_args.args[1]
+        self.assertIn("该预设当前正在使用，删除后将自动恢复为「无预设」状态。", prompt)
+        self.assertIn("自动任务", prompt)
+        self.assertEqual(len(settings["presets"]), 1)
+        self.assertEqual(settings["active_preset_id"], "p1")
+        self.assertEqual(applied, [])
+
+        # 3) 确认删除当前激活预设：删除、清 active、隐藏顶部指示条，并自动按当前 HDR 态回滚快照
+        with mock.patch.object(pages_module, "MessageBox") as box_confirm:
+            box_confirm.return_value.exec.return_value = True
+            window._preset_delete("p1")
+        self.assertEqual(settings["presets"], [])
+        self.assertIsNone(settings["active_preset_id"])
+        self.assertTrue(window._preset_banner.isHidden())
+        self.assertEqual(len(applied), 1)
+        self.assertEqual(applied[0][0]["picture_mode"], 18)
+        self.assertEqual(applied[0][0]["picture_backlight"], 96)
+        self.assertEqual(applied[0][0]["volume_music_speaker"], 30)
+        self.assertEqual(applied[0][1], "恢复为「无预设」")
+        self.assertIs(applied[0][2], True)
+
+        # 4) 无快照时删除当前激活预设：弹窗不含自动恢复提示，不回滚也不崩溃
+        settings_nosnap = {
+            "presets": [{"id": "p3", "name": "无快照", "values": {"picture_mode": 10}}],
+            "active_preset_id": "p3",
+            "preset_snapshot": None,
+        }
+        window_nosnap = self._window(settings_nosnap)
+        window_nosnap.adb_connected = True
+        with mock.patch.object(pages_module, "MessageBox") as box_nosnap, \
+                mock.patch.object(window_nosnap, "restore_preset_snapshot") as restore_mock:
+            box_nosnap.return_value.exec.return_value = True
+            window_nosnap._preset_delete("p3")
+        self.assertNotIn("自动恢复为「无预设」", box_nosnap.call_args.args[1])
+        restore_mock.assert_not_called()
+        self.assertEqual(settings_nosnap["presets"], [])
+        self.assertIsNone(settings_nosnap["active_preset_id"])
 
     def test_cancelled_delete_keeps_the_preset(self):
         from mimonitor_toolbox import pages as pages_module
@@ -2161,6 +2255,415 @@ class ThemeSyncUiTests(TrayTestBase):
             finally:
                 restore = "auto" if previous_mode == Theme.AUTO else ("light" if previous_mode == Theme.LIGHT else "dark")
                 widgets.apply_theme_mode(restore)
+                self._close(window)
+
+
+class HdrPictureModeFollowUiTests(TrayTestBase):
+    """Issue #45（Route A）：画面设置页「HDR 切换时保持当前画面模式」开关位置、持久化与预设激活时置灰提示。"""
+
+    def test_hdr_follow_switch_lives_in_picture_mode_card_and_persists(self):
+        from mimonitor_toolbox import display_features as df_module
+        from mimonitor_toolbox import pages as pages_module
+
+        settings = {"hdr_picture_mode_follow_enabled": False, "active_preset_id": None}
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(df_module, "update_settings", side_effect=settings.update):
+            window = self._app()
+            try:
+                sw = getattr(window, "chk_hdr_picture_mode_follow", None)
+                title_lbl = getattr(window, "hdr_picture_mode_follow_title_label", None)
+                self.assertIsNotNone(sw)
+                self.assertIsNotNone(title_lbl)
+                self.assertIs(sw.parent(), window.mode_btns[14].parent())
+                self.assertFalse(sw.isChecked())
+                self.assertTrue(sw.isEnabled())
+                self.assertEqual(title_lbl.text(), "HDR 切换时保持当前画面模式")
+
+                sw.setChecked(True)
+                self.assertTrue(settings["hdr_picture_mode_follow_enabled"])
+                sw.setChecked(False)
+                self.assertFalse(settings["hdr_picture_mode_follow_enabled"])
+            finally:
+                self._close(window)
+
+        # 启动时读取已保存的 True 状态
+        settings_on = {"hdr_picture_mode_follow_enabled": True, "active_preset_id": None}
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings_on)), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings_on)):
+            window_on = self._app()
+            try:
+                self.assertTrue(window_on.chk_hdr_picture_mode_follow.isChecked())
+                self.assertTrue(window_on.chk_hdr_picture_mode_follow.isEnabled())
+                self.assertEqual(
+                    window_on.hdr_picture_mode_follow_title_label.text(),
+                    "HDR 切换时保持当前画面模式",
+                )
+            finally:
+                self._close(window_on)
+
+    def test_hdr_follow_switch_disabled_and_labeled_when_preset_active(self):
+        from mimonitor_toolbox import display_features as df_module
+        from mimonitor_toolbox import pages as pages_module
+
+        settings = {
+            "hdr_picture_mode_follow_enabled": True,
+            "active_preset_id": "p1",
+            "presets": [{"id": "p1", "name": "办公", "values": {"picture_mode": 14}}],
+        }
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings)):
+            window = self._app()
+            try:
+                sw = window.chk_hdr_picture_mode_follow
+                title_lbl = window.hdr_picture_mode_follow_title_label
+
+                # 启动时已激活预设：开关置灰、标题带括号说明、SwitchButton 开/关文案不被破坏
+                self.assertFalse(sw.isEnabled())
+                self.assertEqual(
+                    title_lbl.text(),
+                    "HDR 切换时保持当前画面模式（当前已使用预设，不允许启用记忆）",
+                )
+                self.assertEqual(sw.toolTip(), pages_module.MEMORY_TAKEOVER_HINT)
+                self.assertEqual(sw.getOnText(), "开")
+                self.assertEqual(sw.getOffText(), "关")
+
+                # 退出预设后恢复启用与原始标题
+                settings["active_preset_id"] = None
+                window._preset_sync()
+                self.assertTrue(sw.isEnabled())
+                self.assertEqual(title_lbl.text(), "HDR 切换时保持当前画面模式")
+
+                # 再次激活预设后重新置灰并恢复后缀提示
+                settings["active_preset_id"] = "p1"
+                window._preset_sync()
+                self.assertFalse(sw.isEnabled())
+                self.assertEqual(
+                    title_lbl.text(),
+                    "HDR 切换时保持当前画面模式（当前已使用预设，不允许启用记忆）",
+                )
+            finally:
+                self._close(window)
+
+
+class DualSlotPresetUiTests(TrayTestBase):
+    """双槽预设（SDR + HDR）卡片摘要徽标与顶部指示条实时联动 UI 测试。"""
+
+    def _card_captions(self, window):
+        from mimonitor_toolbox.widgets import PresetCard
+
+        cards = {}
+        layout = window.preset_flow_host.flow()
+        for idx in range(layout.count()):
+            widget = layout.itemAt(idx).widget()
+            if isinstance(widget, PresetCard):
+                labels = [lbl.text() for lbl in widget.findChildren(QLabel)]
+                cards[widget.preset_id] = labels
+        return cards
+
+    def test_preset_cards_count_unique_keys_across_slots_without_slot_badges(self):
+        from mimonitor_toolbox import display_features as df_module
+        from mimonitor_toolbox import pages as pages_module
+
+        settings = {
+            "active_preset_id": None,
+            "preset_snapshot": {
+                "source": "纯HDR快照",
+                "values": {},
+                "hdr_values": {"picture_mode": 18, "picture_backlight": 95},
+                "at": "2026-12-22 19:00:00",
+            },
+            "presets": [
+                {
+                    "id": "p_dual",
+                    "name": "双槽预设",
+                    "values": {
+                        "picture_mode": 14,
+                        "picture_backlight": 50,
+                        "volume_music_speaker": 40,
+                    },
+                    "hdr_values": {
+                        "picture_mode": 18,
+                        "picture_backlight": 95,
+                        "picture_local_dimming": 3,
+                    },
+                },
+                {
+                    "id": "p_hdr_only",
+                    "name": "仅HDR预设",
+                    "values": {"volume_music_speaker": 30},
+                    "hdr_values": {
+                        "picture_mode": 16,
+                        "picture_backlight": 100,
+                    },
+                },
+                {
+                    "id": "p_sdr_only",
+                    "name": "普通SDR预设",
+                    "values": {
+                        "picture_mode": 14,
+                        "picture_backlight": 45,
+                    },
+                },
+                {
+                    "id": "p_no_pic",
+                    "name": "关闭画质",
+                    "options": {
+                        "picture": False,
+                        "display_sync": False,
+                        "game_tools": False,
+                        "screen_light": False,
+                        "audio": True,
+                    },
+                    "values": {
+                        "picture_mode": 14,
+                        "volume_music_speaker": 50,
+                    },
+                    "hdr_values": {
+                        "picture_mode": 18,
+                        "picture_backlight": 95,
+                    },
+                },
+            ],
+        }
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings)):
+            window = self._app()
+            try:
+                window._preset_sync()
+                captions = self._card_captions(window)
+
+                # 双槽去重计数：picture_mode, picture_backlight, picture_local_dimming, volume_music_speaker = 4 项
+                # 卡片不再显示 "已存 SDR/HDR" / "仅 HDR 画质" 徽标
+                dual_text = " ".join(captions["p_dual"])
+                self.assertIn("4 项设置", dual_text)
+                self.assertNotIn("已存 SDR/HDR", dual_text)
+                self.assertNotIn("仅 HDR 画质", dual_text)
+
+                # 仅 HDR 画质：volume + picture_mode + picture_backlight = 3 项（不显示 0 项设置、不显示徽标）
+                hdr_text = " ".join(captions["p_hdr_only"])
+                self.assertIn("3 项设置", hdr_text)
+                self.assertNotIn("已存 SDR/HDR", hdr_text)
+                self.assertNotIn("仅 HDR 画质", hdr_text)
+
+                # 普通/旧 SDR 预设：保持简洁格式
+                sdr_text = " ".join(captions["p_sdr_only"])
+                self.assertIn("2 项设置", sdr_text)
+                self.assertNotIn("已存 SDR/HDR", sdr_text)
+                self.assertNotIn("仅 HDR 画质", sdr_text)
+
+                # 关闭画质大项时：不统计 hdr_values 且不显示徽标
+                no_pic_text = " ".join(captions["p_no_pic"])
+                self.assertIn("1 项设置", no_pic_text)
+                self.assertNotIn("已存 SDR/HDR", no_pic_text)
+                self.assertNotIn("仅 HDR 画质", no_pic_text)
+
+                # 「无预设」基线卡能识别仅含 hdr_values 的快照
+                layout = window.preset_flow_host.flow()
+                baseline_card = next(
+                    layout.itemAt(i).widget()
+                    for i in range(layout.count())
+                    if isinstance(layout.itemAt(i).widget(), PresetCard)
+                    and layout.itemAt(i).widget().preset_id == BASELINE_PRESET_ID
+                )
+                self.assertIn("纯HDR快照", baseline_card.toolTip())
+            finally:
+                self._close(window)
+
+    def test_preset_banner_updates_live_across_hdr_transitions(self):
+        from mimonitor_toolbox import display_features as df_module
+        from mimonitor_toolbox import pages as pages_module
+
+        settings = {
+            "active_preset_id": "p1",
+            "presets": [{
+                "id": "p1",
+                "name": "观影",
+                "values": {"picture_mode": 9, "volume_music_speaker": 45},
+                "hdr_values": {"picture_mode": 17, "picture_backlight": 95},
+            }],
+        }
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings)):
+            window = self._app()
+            try:
+                # 1) 基线 SDR -> 顶部指示条显示 SDR 槽位提示
+                window._on_hdr_memory_state_detected(False, "Windows HDR")
+                self.assertEqual(
+                    window._preset_banner.text_label.text(),
+                    "当前使用的预设「观影」· SDR，画质改动将保存到 SDR 配置",
+                )
+
+                # 2) SDR -> HDR -> 顶部指示条实时切换为 HDR 槽位提示
+                window._on_hdr_memory_state_detected(True, "Windows HDR")
+                self.assertEqual(
+                    window._preset_banner.text_label.text(),
+                    "当前使用的预设「观影」· HDR，画质改动将保存到 HDR 配置",
+                )
+
+                # 3) HDR 状态未知 -> 回退通用文案
+                window._hdr_windows_state = None
+                window._reconcile_hdr_memory_state("信号未知")
+                self.assertEqual(
+                    window._preset_banner.text_label.text(),
+                    "当前使用的预设「观影」，修改的内容将保存到预设",
+                )
+
+                # 4) picture=False 时即使在 HDR 也展示通用文案
+                window._hdr_windows_state = True
+                settings["presets"][0]["options"] = {"picture": False, "audio": True}
+                window._update_preset_banner()
+                self.assertEqual(
+                    window._preset_banner.text_label.text(),
+                    "当前使用的预设「观影」，修改的内容将保存到预设",
+                )
+            finally:
+                self._close(window)
+
+    def test_preset_toggle_tray_updates_switches_in_place_without_recreating_cards(self):
+        from PyQt6.QtCore import QAbstractAnimation
+        from mimonitor_toolbox import display_features as df_module
+        from mimonitor_toolbox import pages as pages_module
+        from mimonitor_toolbox.presets import TRAY_PRESET_LIMIT
+        from mimonitor_toolbox.widgets import PresetCard
+
+        settings = {
+            "active_preset_id": None,
+            "tray_presets": ["p1"],
+            "presets": [
+                {"id": "p1", "name": "预设1", "values": {"picture_mode": 14}},
+                {"id": "p2", "name": "预设2", "values": {"picture_mode": 10}},
+                {"id": "p3", "name": "预设3", "values": {"picture_mode": 9}},
+                {"id": "p4", "name": "预设4", "values": {"picture_mode": 14}},
+                {"id": "p5", "name": "预设5", "values": {"picture_mode": 14}},
+            ],
+        }
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(pages_module, "update_settings", side_effect=settings.update), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings)):
+            window = self._app()
+            try:
+                window._preset_sync()
+                initial_cards = {card.preset_id: card for card in window._preset_cards}
+                all_pids = (BASELINE_PRESET_ID, "p1", "p2", "p3", "p4", "p5")
+                self.assertEqual(set(initial_cards), set(all_pids))
+
+                # 重建后已选中的 p1 卡片不应播放滑动动画，且滑块位于开启终点
+                p1_indicator = initial_cards["p1"].tray_switch.indicator
+                self.assertNotEqual(
+                    p1_indicator.slideAni.state(),
+                    QAbstractAnimation.State.Running,
+                )
+                self.assertEqual(p1_indicator.sliderX, 25)
+                self.assertEqual(initial_cards["p2"].tray_switch.indicator.sliderX, 5)
+
+                # 监听每张卡片 tray_switch.setChecked 调用，确认拨动一张卡片时其它卡片开关不被重设
+                set_checked_calls = {pid: [] for pid in initial_cards}
+                for pid, card in initial_cards.items():
+                    orig_set = card.tray_switch.setChecked
+
+                    def _wrap(checked, _pid=pid, _orig=orig_set):
+                        set_checked_calls[_pid].append(bool(checked))
+                        return _orig(checked)
+
+                    card.tray_switch.setChecked = _wrap
+
+                # 拨动 p2 开（模拟用户点开关后触发 _preset_toggle_tray）
+                initial_cards["p2"].tray_switch.setChecked(True)
+                set_checked_calls["p2"].clear()
+                window._preset_toggle_tray("p2", True)
+
+                after_cards = {card.preset_id: card for card in window._preset_cards}
+                for pid, card in initial_cards.items():
+                    self.assertIs(after_cards[pid], card)
+                self.assertEqual(settings["tray_presets"], ["p1", "p2"])
+                for pid in all_pids:
+                    self.assertEqual(set_checked_calls[pid], [])
+
+                # 拨动 p3、p4 开 -> 达到上限 4：未选中的 baseline 与 p5 应就地置灰，且不重设任何开关状态
+                for pid in ("p3", "p4"):
+                    initial_cards[pid].tray_switch.setChecked(True)
+                    set_checked_calls[pid].clear()
+                    window._preset_toggle_tray(pid, True)
+
+                self.assertEqual(len(settings["tray_presets"]), TRAY_PRESET_LIMIT)
+                for pid, card in initial_cards.items():
+                    self.assertIs(window._preset_cards[list(initial_cards).index(pid)], card)
+                self.assertFalse(initial_cards["p5"].tray_switch.isEnabled())
+                self.assertIn(str(TRAY_PRESET_LIMIT), initial_cards["p5"].tray_switch.toolTip())
+                for pid in all_pids:
+                    self.assertEqual(set_checked_calls[pid], [])
+
+                # 超上限强行拨动 p5 开：仅把 p5 拨回 False，其他卡片与卡片实例全部不动
+                initial_cards["p5"].tray_switch.blockSignals(True)
+                initial_cards["p5"].tray_switch.setChecked(True)
+                initial_cards["p5"].tray_switch.blockSignals(False)
+                set_checked_calls["p5"].clear()
+                window._preset_toggle_tray("p5", True)
+                self.assertEqual(settings["tray_presets"], ["p1", "p2", "p3", "p4"])
+                self.assertFalse(initial_cards["p5"].tray_switch.isChecked())
+                self.assertEqual(set_checked_calls["p5"], [False])
+                for pid in (BASELINE_PRESET_ID, "p1", "p2", "p3", "p4"):
+                    self.assertEqual(set_checked_calls[pid], [])
+            finally:
+                self._close(window)
+
+    def test_preset_card_item_count_reflects_non_destructive_options_toggle(self):
+        from mimonitor_toolbox import display_features as df_module
+        from mimonitor_toolbox import pages as pages_module
+
+        settings = {
+            "active_preset_id": None,
+            "presets": [{
+                "id": "p1",
+                "name": "影音",
+                "values": {
+                    "picture_mode": 9,
+                    "picture_backlight": 50,
+                    "mitv.settings.db.sound.device.output_device": 8,
+                },
+                "hdr_values": {
+                    "picture_mode": 17,
+                    "picture_local_dimming": 3,
+                },
+            }],
+        }
+        with mock.patch.object(pages_module, "load_settings", side_effect=lambda: dict(settings)), \
+                mock.patch.object(df_module, "load_settings", side_effect=lambda: dict(settings)):
+            window = self._app()
+            try:
+                # 1) 全选时：picture_mode, picture_backlight, picture_local_dimming, sound = 4 项 + 声音标签
+                window._preset_sync()
+                text_all = " ".join(self._card_captions(window)["p1"])
+                self.assertIn("4 项设置", text_all)
+                self.assertIn("声音:", text_all)
+
+                # 2) 取消全部大项（底层 values/hdr_values 保留）：显示 0 项设置且无声音标签
+                settings["presets"][0]["options"] = {
+                    "picture": False,
+                    "display_sync": False,
+                    "game_tools": False,
+                    "audio": False,
+                    "screen_light": False,
+                }
+                window._preset_sync()
+                text_none = " ".join(self._card_captions(window)["p1"])
+                self.assertIn("0 项设置", text_none)
+                self.assertNotIn("声音:", text_none)
+
+                # 3) 重新勾选全部大项：立即恢复 4 项设置与声音标签
+                settings["presets"][0]["options"] = {
+                    "picture": True,
+                    "display_sync": True,
+                    "game_tools": True,
+                    "audio": True,
+                    "screen_light": True,
+                }
+                window._preset_sync()
+                text_restored = " ".join(self._card_captions(window)["p1"])
+                self.assertIn("4 项设置", text_restored)
+                self.assertIn("声音:", text_restored)
+            finally:
                 self._close(window)
 
 

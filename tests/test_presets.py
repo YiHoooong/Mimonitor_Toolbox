@@ -1099,5 +1099,386 @@ class PresetOptionsGroupTests(unittest.TestCase):
             self.assertEqual(presets.item_option_group(item.id), item.group)
 
 
+class HdrPresetRoutingTests(unittest.TestCase):
+    """Issue #45（Route A）：预设 SDR/HDR 模式路由与 apply_preset 兼容行为。"""
+
+    def test_resolve_preset_picture_mode_handles_group_mapping_and_sdr_restore(self):
+        from mimonitor_toolbox import core, presets
+
+        self.assertFalse(hasattr(core, "HDR_BINDABLE_PICTURE_MODES"))
+        self.assertFalse(hasattr(presets, "HDR_BINDABLE_PICTURE_MODES"))
+        self.assertFalse(hasattr(presets, "normalize_preset_hdr_picture_mode"))
+
+        # 缺失或非法 picture_mode 返回 None
+        for bad_vals in (None, {}, {"picture_mode": None}, {"picture_mode": True},
+                         {"picture_mode": 14.0}, {"picture_mode": "invalid"}):
+            self.assertIsNone(presets.resolve_preset_picture_mode(bad_vals, is_hdr=True))
+            self.assertIsNone(presets.resolve_preset_picture_mode(bad_vals, is_hdr=False))
+
+        # HDR 下按主模式组映射（14/69/73->18, 10/64/68->16, 9->17），支持字符串数字；
+        # 已为 HDR/Dolby 场景（含子类型 25/30）或未知模式原样保留
+        for sdr_mode, hdr_mode in (
+            (14, 18), ("14", 18), (69, 18), (73, 18),
+            (10, 16), (" 10 ", 16), (64, 16), (68, 16),
+            (9, 17), ("9", 17),
+        ):
+            self.assertEqual(
+                presets.resolve_preset_picture_mode({"picture_mode": sdr_mode}, is_hdr=True),
+                hdr_mode,
+            )
+        for existing_hdr in (15, 18, 30, 16, 25, 17, 13, 61):
+            self.assertEqual(
+                presets.resolve_preset_picture_mode({"picture_mode": existing_hdr}, is_hdr=True),
+                existing_hdr,
+            )
+        self.assertEqual(
+            presets.resolve_preset_picture_mode({"picture_mode": 999}, is_hdr=True),
+            999,
+        )
+
+        # SDR 下保留原 SDR 主模式与子模式；已存 HDR 模式及子类型映射回 SDR 主模式
+        for sdr_mode in (14, 69, 73, 10, 64, 68, 9):
+            self.assertEqual(
+                presets.resolve_preset_picture_mode({"picture_mode": sdr_mode}, is_hdr=False),
+                sdr_mode,
+            )
+        for stored_hdr, sdr_primary in ((18, 14), (30, 14), (16, 10), (25, 10), (17, 9), (13, 10)):
+            self.assertEqual(
+                presets.resolve_preset_picture_mode({"picture_mode": stored_hdr}, is_hdr=False),
+                sdr_primary,
+            )
+        # 未归属任何主模式组的 HDR/Dolby 场景原样返回
+        self.assertEqual(
+            presets.resolve_preset_picture_mode({"picture_mode": 61}, is_hdr=False),
+            61,
+        )
+
+    def test_apply_preset_routes_picture_mode_in_hdr_without_mutating_caller_values(self):
+        from mimonitor_toolbox import core, presets
+
+        # 1) SDR 标准预设（14）在 HDR 下应用 -> 自动路由为 18，启用 HDR 色调映射，不改 caller values
+        values_std = full_values(mode=14)
+        snapshot_before = dict(values_std)
+        adb_hdr = FakeAdb()
+        res_hdr = presets.apply_preset(adb_hdr, values_std, is_hdr=True)
+        self.assertEqual(res_hdr.failed, [])
+        self.assertIn(("put", "picture_mode", "18", True), adb_hdr.calls)
+        self.assertNotIn(("put", "picture_mode", "14", True), adb_hdr.calls)
+        self.assertIn("HDR 色调映射", res_hdr.applied)
+        self.assertIn(("hdr_tone_mapping", 5, 3, True), adb_hdr.calls)
+        self.assertEqual(values_std, snapshot_before, "apply_preset 不得修改调用方传入的 values 字典")
+
+        # 2) SDR 游戏预设（10）在 HDR 下应用 -> 自动路由为 16（HDR 游戏），游戏 MEMC 与准星按 16 生效
+        values_game = full_values(mode=10, memc=2, front_sight_index=3)
+        adb_game = FakeAdb()
+        res_game = presets.apply_preset(adb_game, values_game, is_hdr=True)
+        self.assertEqual(res_game.failed, [])
+        self.assertIn(("put", "picture_mode", "16", True), adb_game.calls)
+        self.assertIn("HDR 色调映射", res_game.applied)
+        self.assertIn(("jni_set", core.MEMC_GAME_JNI_KEY, 2, 3, True), adb_game.calls)
+        self.assertIn(("put", "front_sight_index", "3", True), adb_game.calls)
+        self.assertEqual(values_game["picture_mode"], 10)
+
+        # 3) SDR 电影预设（9）在 HDR 下应用 -> 自动路由为 17（HDR 电影），启用 HDR 色调映射
+        values_movie = full_values(mode=9)
+        adb_movie = FakeAdb()
+        res_movie = presets.apply_preset(adb_movie, values_movie, is_hdr=True)
+        self.assertEqual(res_movie.failed, [])
+        self.assertIn(("put", "picture_mode", "17", True), adb_movie.calls)
+        self.assertIn("HDR 色调映射", res_movie.applied)
+        self.assertEqual(values_movie["picture_mode"], 9)
+
+        # 4) HDR 预设（18/16/17）在 SDR 下应用 -> 自动路由回 SDR 主模式（14/10/9），跳过 HDR 色调映射
+        for hdr_mode, expected_sdr in ((18, 14), (16, 10), (17, 9)):
+            values_hdr = full_values(mode=hdr_mode)
+            adb_sdr = FakeAdb()
+            res_sdr = presets.apply_preset(adb_sdr, values_hdr, is_hdr=False)
+            self.assertEqual(res_sdr.failed, [])
+            self.assertIn(("put", "picture_mode", str(expected_sdr), True), adb_sdr.calls)
+            self.assertNotIn("HDR 色调映射", res_sdr.applied)
+            self.assertEqual(values_hdr["picture_mode"], hdr_mode)
+
+        # 5) is_hdr=None（默认）保持原有直写行为不做路由
+        adb_raw = FakeAdb()
+        res_raw = presets.apply_preset(adb_raw, full_values(mode=18))
+        self.assertEqual(res_raw.failed, [])
+        self.assertIn(("put", "picture_mode", "18", True), adb_raw.calls)
+
+        # 6) 未启用 picture 大项时，即使传了 is_hdr=True 也不写 picture_mode
+        opts = {"picture": False, "display_sync": False, "game_tools": False, "screen_light": False, "audio": True}
+        adb_no_pic = FakeAdb()
+        res_no_pic = presets.apply_preset(
+            adb_no_pic, full_values(mode=14), options=opts, is_hdr=True
+        )
+        self.assertEqual(res_no_pic.failed, [])
+        self.assertFalse(any(c[0] == "put" and c[1] == "picture_mode" for c in adb_no_pic.calls))
+
+
+class DualSlotPresetTests(unittest.TestCase):
+    """双槽预设（SDR `values` + HDR `hdr_values` + 非画面共享项）工具函数与组合应用测试。"""
+
+    def test_is_picture_setting_key_and_split_preset_values(self):
+        from mimonitor_toolbox import core, presets
+
+        for pic_key in (
+            "picture_mode",
+            "picture_backlight",
+            "xiaomi_picture_backlight",
+            "picture_local_dimming",
+            "tv_picture_video_local_dimming",
+            "picture_hdr_tone_mapping",
+            "settings_display_hdr_color_tone",
+            core.MEMC_SETTINGS_KEY,
+        ):
+            self.assertTrue(presets.is_picture_setting_key(pic_key), pic_key)
+
+        for shared_key in (
+            "freesync",
+            "mode_320",
+            "front_sight_index",
+            "mt_game_scope",
+            "monitor_menu_fps_counter",
+            "atmosphere_light_switcher_pm2",
+            "volume_music_speaker",
+            "media_muted",
+            core.SOUND_OUTPUT_SETTINGS_KEY,
+        ):
+            self.assertFalse(presets.is_picture_setting_key(shared_key), shared_key)
+
+        self.assertEqual(presets.split_preset_values(None), ({}, {}))
+        self.assertEqual(presets.split_preset_values("bad"), ({}, {}))
+
+        pic, shared = presets.split_preset_values(full_values(mode=14, freesync=1, volume_music_speaker=42))
+        self.assertIn("picture_mode", pic)
+        self.assertIn("picture_backlight", pic)
+        self.assertNotIn("freesync", pic)
+        self.assertNotIn("volume_music_speaker", pic)
+        self.assertEqual(shared["freesync"], 1)
+        self.assertEqual(shared["volume_music_speaker"], 42)
+        self.assertNotIn("picture_mode", shared)
+        self.assertEqual(set(pic) | set(shared), set(full_values()))
+        self.assertEqual(set(pic) & set(shared), set())
+
+    def test_filter_hdr_picture_values_and_slot_summary_respect_options(self):
+        from mimonitor_toolbox import presets
+
+        mixed_hdr = {
+            "picture_mode": 18,
+            "picture_backlight": 95,
+            "volume_music_speaker": 30,
+            "freesync": 1,
+        }
+        self.assertEqual(
+            presets.filter_hdr_picture_values(mixed_hdr),
+            {"picture_mode": 18, "picture_backlight": 95},
+        )
+        self.assertEqual(
+            presets.filter_hdr_picture_values(mixed_hdr, {"picture": False, "audio": True}),
+            {},
+        )
+        self.assertEqual(presets.filter_hdr_picture_values(None), {})
+
+        self.assertEqual(presets.preset_picture_slot_summary(None), (False, False))
+        self.assertEqual(
+            presets.preset_picture_slot_summary({"values": {"picture_mode": 14}}),
+            (True, False),
+        )
+        self.assertEqual(
+            presets.preset_picture_slot_summary({
+                "values": {"volume_music_speaker": 40},
+                "hdr_values": {"picture_mode": 16, "picture_backlight": 100},
+            }),
+            (False, True),
+        )
+        self.assertEqual(
+            presets.preset_picture_slot_summary({
+                "values": {"picture_mode": 14, "volume_music_speaker": 40},
+                "hdr_values": {"picture_mode": 18, "picture_backlight": 95},
+            }),
+            (True, True),
+        )
+        self.assertEqual(
+            presets.preset_picture_slot_summary({
+                "options": {"picture": False, "audio": True},
+                "values": {"picture_mode": 14, "volume_music_speaker": 40},
+                "hdr_values": {"picture_mode": 18, "picture_backlight": 95},
+            }),
+            (False, False),
+        )
+
+    def test_compose_preset_values_and_apply_for_sdr_only_hdr_only_and_dual_slot(self):
+        from mimonitor_toolbox import presets
+
+        self.assertEqual(presets.compose_preset_values(None, is_hdr=False), {})
+
+        # 1) 仅 SDR 预设（无 hdr_values）：SDR 返回完整 values；HDR 对称地仅路由 picture_mode + 共享项，
+        #    绝不把 SDR 背光/控光灌进 HDR，且 apply_preset 干净跳过其它画面项不报失败。
+        for sdr_mode, expected_hdr_mode in ((14, 18), (10, 16), (9, 17)):
+            with self.subTest(sdr_mode=sdr_mode, expected_hdr=expected_hdr_mode):
+                sdr_vals = full_values(mode=sdr_mode, volume_music_speaker=35, screen_light_mode=2)
+                sdr_vals["picture_backlight"] = 42
+                sdr_vals["xiaomi_picture_backlight"] = 42
+                sdr_vals["picture_local_dimming"] = 1
+                sdr_only = {"values": sdr_vals}
+
+                composed_sdr = presets.compose_preset_values(sdr_only, is_hdr=False)
+                self.assertEqual(composed_sdr, sdr_vals)
+
+                composed_hdr = presets.compose_preset_values(sdr_only, is_hdr=True)
+                self.assertEqual(composed_hdr["picture_mode"], expected_hdr_mode)
+                self.assertEqual(composed_hdr["volume_music_speaker"], 35)
+                self.assertEqual(composed_hdr["atmosphere_light_switcher_pm2"], 2)
+                self.assertNotIn("picture_backlight", composed_hdr)
+                self.assertNotIn("xiaomi_picture_backlight", composed_hdr)
+                self.assertNotIn("picture_local_dimming", composed_hdr)
+                self.assertNotIn("picture_contrast", composed_hdr)
+
+                adb_sdr_in_hdr = FakeAdb()
+                res_sdr_in_hdr = presets.apply_preset(adb_sdr_in_hdr, composed_hdr, is_hdr=True)
+                self.assertEqual(res_sdr_in_hdr.failed, [])
+                self.assertIn("画面模式", res_sdr_in_hdr.applied)
+                self.assertIn("音量", res_sdr_in_hdr.applied)
+                self.assertIn("背光", [name for name, _ in res_sdr_in_hdr.skipped])
+                self.assertIn(("put", "picture_mode", str(expected_hdr_mode), True), adb_sdr_in_hdr.calls)
+                self.assertFalse(
+                    any(c[0] == "jni_set" and c[1] == "g_disp__disp_back_light" for c in adb_sdr_in_hdr.calls)
+                )
+                self.assertFalse(
+                    any(c[0] == "put" and c[1] == "picture_local_dimming" for c in adb_sdr_in_hdr.calls)
+                )
+
+        # 1b) 仅 SDR 预设但缺少 picture_mode 时，HDR 组合只返回共享项
+        sdr_no_mode = {"values": {"picture_backlight": 40, "volume_music_speaker": 28}}
+        self.assertEqual(
+            presets.compose_preset_values(sdr_no_mode, is_hdr=True),
+            {"volume_music_speaker": 28},
+        )
+
+        # 2) 仅 HDR 预设（values 仅含共享项，hdr_values 含 HDR 画面）：
+        #    HDR 下应用 hdr_values + shared；回 SDR 仅路由 picture_mode (18->14 / 16->10 / 17->9)，
+        #    绝不把 HDR 背光/控光灌进 SDR，且 apply_preset 干净跳过其它画面项不报失败。
+        for hdr_mode, expected_sdr_mode in ((18, 14), (16, 10), (17, 9)):
+            with self.subTest(hdr_mode=hdr_mode, expected_sdr=expected_sdr_mode):
+                hdr_pic, shared_vals = presets.split_preset_values(
+                    full_values(mode=hdr_mode, volume_music_speaker=45, screen_light_mode=2)
+                )
+                hdr_pic["picture_backlight"] = 100
+                hdr_pic["xiaomi_picture_backlight"] = 100
+                hdr_pic["picture_local_dimming"] = 3
+                hdr_only = {"values": shared_vals, "hdr_values": hdr_pic}
+
+                in_hdr = presets.compose_preset_values(hdr_only, is_hdr=True)
+                self.assertEqual(in_hdr["picture_mode"], hdr_mode)
+                self.assertEqual(in_hdr["picture_backlight"], 100)
+                self.assertEqual(in_hdr["volume_music_speaker"], 45)
+
+                in_sdr = presets.compose_preset_values(hdr_only, is_hdr=False)
+                self.assertEqual(in_sdr["picture_mode"], expected_sdr_mode)
+                self.assertEqual(in_sdr["volume_music_speaker"], 45)
+                self.assertEqual(in_sdr["atmosphere_light_switcher_pm2"], 2)
+                self.assertNotIn("picture_backlight", in_sdr)
+                self.assertNotIn("picture_local_dimming", in_sdr)
+                self.assertNotIn("picture_contrast", in_sdr)
+
+                adb_sdr = FakeAdb()
+                res_sdr = presets.apply_preset(adb_sdr, in_sdr, is_hdr=False)
+                self.assertEqual(res_sdr.failed, [])
+                self.assertIn("画面模式", res_sdr.applied)
+                self.assertIn("音量", res_sdr.applied)
+                self.assertIn("背光", [name for name, _ in res_sdr.skipped])
+                self.assertIn(("put", "picture_mode", str(expected_sdr_mode), True), adb_sdr.calls)
+                self.assertFalse(
+                    any(c[0] == "jni_set" and c[1] == "g_disp__disp_back_light" for c in adb_sdr.calls)
+                )
+                self.assertFalse(
+                    any(c[0] == "put" and c[1] == "picture_local_dimming" for c in adb_sdr.calls)
+                )
+
+        # 2b) 仅 HDR 预设但 hdr_values 不含 picture_mode 时，SDR 组合只返回共享项
+        hdr_no_mode = {
+            "values": {"volume_music_speaker": 30},
+            "hdr_values": {"picture_backlight": 90},
+        }
+        self.assertEqual(
+            presets.compose_preset_values(hdr_no_mode, is_hdr=False),
+            {"volume_music_speaker": 30},
+        )
+
+        # 2c) 旧版单槽 HDR 预设（HDR 参数直接存在 values 中、无 hdr_values）：
+        #     HDR 下保留全部 HDR 参数；SDR 下仅路由 picture_mode + 共享项，绝不把 HDR 背光/控光灌进 SDR
+        for legacy_hdr_mode, expected_sdr_mode in ((18, 14), (16, 10), (17, 9)):
+            with self.subTest(legacy_hdr=legacy_hdr_mode, expected_sdr=expected_sdr_mode):
+                legacy_vals = full_values(mode=legacy_hdr_mode, volume_music_speaker=52)
+                legacy_vals["picture_backlight"] = 100
+                legacy_vals["xiaomi_picture_backlight"] = 100
+                legacy_vals["picture_local_dimming"] = 3
+                legacy_preset = {"values": legacy_vals}
+
+                composed_legacy_hdr = presets.compose_preset_values(legacy_preset, is_hdr=True)
+                self.assertEqual(composed_legacy_hdr, legacy_vals)
+
+                composed_legacy_sdr = presets.compose_preset_values(legacy_preset, is_hdr=False)
+                self.assertEqual(composed_legacy_sdr["picture_mode"], expected_sdr_mode)
+                self.assertEqual(composed_legacy_sdr["volume_music_speaker"], 52)
+                self.assertNotIn("picture_backlight", composed_legacy_sdr)
+                self.assertNotIn("picture_local_dimming", composed_legacy_sdr)
+                self.assertNotIn("picture_contrast", composed_legacy_sdr)
+
+                adb_legacy_sdr = FakeAdb()
+                res_legacy_sdr = presets.apply_preset(adb_legacy_sdr, composed_legacy_sdr, is_hdr=False)
+                self.assertEqual(res_legacy_sdr.failed, [])
+                self.assertIn("画面模式", res_legacy_sdr.applied)
+                self.assertIn("音量", res_legacy_sdr.applied)
+                self.assertIn("背光", [name for name, _ in res_legacy_sdr.skipped])
+                self.assertIn(("put", "picture_mode", str(expected_sdr_mode), True), adb_legacy_sdr.calls)
+                self.assertFalse(
+                    any(c[0] == "jni_set" and c[1] == "g_disp__disp_back_light" for c in adb_legacy_sdr.calls)
+                )
+                self.assertFalse(
+                    any(c[0] == "put" and c[1] == "picture_local_dimming" for c in adb_legacy_sdr.calls)
+                )
+
+        # 3) 双槽预设：SDR 与 HDR 画质严格隔离，共享项两边共用，options 同步生效
+        dual = {
+            "values": {
+                "picture_mode": 14,
+                "picture_backlight": 42,
+                "picture_contrast": 55,
+                "volume_music_speaker": 60,
+                "freesync": 1,
+            },
+            "hdr_values": {
+                "picture_mode": 18,
+                "picture_backlight": 98,
+                "picture_local_dimming": 3,
+            },
+        }
+        dual_sdr = presets.compose_preset_values(dual, is_hdr=False)
+        self.assertEqual(dual_sdr["picture_mode"], 14)
+        self.assertEqual(dual_sdr["picture_backlight"], 42)
+        self.assertEqual(dual_sdr["picture_contrast"], 55)
+        self.assertNotIn("picture_local_dimming", dual_sdr)
+        self.assertEqual(dual_sdr["volume_music_speaker"], 60)
+        self.assertEqual(dual_sdr["freesync"], 1)
+
+        dual_hdr = presets.compose_preset_values(dual, is_hdr=True)
+        self.assertEqual(dual_hdr["picture_mode"], 18)
+        self.assertEqual(dual_hdr["picture_backlight"], 98)
+        self.assertEqual(dual_hdr["picture_local_dimming"], 3)
+        self.assertNotIn("picture_contrast", dual_hdr)
+        self.assertEqual(dual_hdr["volume_music_speaker"], 60)
+        self.assertEqual(dual_hdr["freesync"], 1)
+
+        no_pic_opts = {"picture": False, "audio": True, "display_sync": False, "game_tools": False, "screen_light": False}
+        self.assertEqual(
+            presets.compose_preset_values(dual, is_hdr=True, options=no_pic_opts),
+            {"volume_music_speaker": 60},
+        )
+        self.assertEqual(
+            presets.compose_preset_values(dual, is_hdr=False, options=no_pic_opts),
+            {"volume_music_speaker": 60},
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

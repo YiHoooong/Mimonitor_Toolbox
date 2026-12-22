@@ -40,6 +40,9 @@ jobs:
     runs-on: macos-26
     steps:
       - uses: actions/checkout@v4
+        with:
+          # 拉全量历史与 tag，确保非 tag 触发时 build_app.sh 能用 git describe / rev-list 推导版本号
+          fetch-depth: 0
 
       # 这个坑在本项目已经踩了五次（$DMG_NAME（、$LSUI（ …）。
       # bash 在 UTF-8 locale 下会把紧跟变量之后的全角标点当成变量名的一部分，
@@ -147,7 +150,15 @@ jobs:
 
       - name: 打包 .app（通用二进制）
         working-directory: macos
-        run: ./build_app.sh
+        env:
+          APP_BUILD: ${{ github.run_number }}
+        run: |
+          set -euo pipefail
+          # 打 v* tag 时直接取标签名（去掉前缀 v）；非 tag 构建留空，交由 build_app.sh 回退 git describe
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            export APP_VERSION="${GITHUB_REF_NAME#v}"
+          fi
+          ./build_app.sh
 
       - name: 校验产物
         working-directory: macos
@@ -176,6 +187,23 @@ jobs:
           echo "LSUIElement: ${LSUI}（应为「未设置」）"
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$APP/Contents/Info.plist")" = "AppIcon" \
               || { echo "Info.plist 未引用图标"; exit 1; }
+          SHORT_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$APP/Contents/Info.plist")
+          BUILD_VER=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$APP/Contents/Info.plist")
+          echo "CFBundleShortVersionString: ${SHORT_VER}"
+          echo "CFBundleVersion: ${BUILD_VER}"
+          case "$SHORT_VER" in
+            ""|"0.1.0"|*'$'*)
+              echo "❌ CFBundleShortVersionString 异常: ${SHORT_VER}"; exit 1 ;;
+          esac
+          case "$BUILD_VER" in
+            ""|*'$'*)
+              echo "❌ CFBundleVersion 异常: ${BUILD_VER}"; exit 1 ;;
+          esac
+          if [[ "${GITHUB_REF:-}" == refs/tags/v* ]]; then
+            EXPECTED_VER="${GITHUB_REF_NAME#v}"
+            [ "$SHORT_VER" = "$EXPECTED_VER" ] \
+                || { echo "❌ CFBundleShortVersionString 与 tag 不一致：期望 ${EXPECTED_VER}，实际 ${SHORT_VER}"; exit 1; }
+          fi
           iconutil -c iconset "$R/AppIcon.icns" -o /tmp/iconcheck.iconset \
               || { echo "icns 无法解析"; exit 1; }
           ICON_COUNT=$(ls /tmp/iconcheck.iconset | wc -l)

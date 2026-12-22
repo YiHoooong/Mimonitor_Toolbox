@@ -198,6 +198,7 @@ def _load_settings_unlocked(strict=False):
         "scan_block_devices": [],
         "scan_force_subnets": [],
         "hdr_sdr_local_dimming_enabled": False,
+        "hdr_picture_mode_follow_enabled": False,
         "hdr_local_dimming_memory_on_device": False,
         "hdr_target_display_id": "",
         "local_dimming_memory": {"sdr": None, "hdr": None},
@@ -272,6 +273,9 @@ def _load_settings_unlocked(strict=False):
     merged["active_preset_id"] = active if isinstance(active, str) and active in preset_ids else None
     merged["connection_mode"] = normalize_connection_mode(merged.get("connection_mode"))
     merged["verbose_log"] = bool(merged.get("verbose_log", False))
+    merged["hdr_picture_mode_follow_enabled"] = bool(
+        merged.get("hdr_picture_mode_follow_enabled", False)
+    )
     return merged
 
 def load_settings():

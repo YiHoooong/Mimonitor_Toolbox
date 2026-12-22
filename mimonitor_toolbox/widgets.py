@@ -1452,6 +1452,24 @@ PRESET_CARD_WIDTH = 240
 PRESET_CARD_HEIGHT = 172
 
 
+def _set_switch_checked_silently(switch, checked):
+    """设置 SwitchButton 选中态，不触发 checkedChanged 信号也不播放滑动动画。"""
+    checked = bool(checked)
+    was_blocked = switch.blockSignals(True)
+    try:
+        if switch.isChecked() != checked:
+            switch.setChecked(checked)
+        indicator = getattr(switch, "indicator", None)
+        if indicator is not None:
+            ani = getattr(indicator, "slideAni", None)
+            if ani is not None:
+                ani.stop()
+            if hasattr(indicator, "setSliderX"):
+                indicator.setSliderX(25 if checked else 5)
+    finally:
+        switch.blockSignals(was_blocked)
+
+
 class PresetCard(SimpleCardWidget):
     """预设卡片。
 
@@ -1500,17 +1518,17 @@ class PresetCard(SimpleCardWidget):
 
         tray_row = QHBoxLayout()
         tray_row.setSpacing(6)
-        tray_label = CaptionLabel("在托盘显示", self)
-        tray_row.addWidget(tray_label)
+        self.tray_label = CaptionLabel("在托盘显示", self)
+        tray_row.addWidget(self.tray_label)
         tray_row.addStretch(1)
         self.tray_switch = SwitchButton(self)
         self.tray_switch.setOnText("开")
         self.tray_switch.setOffText("关")
-        self.tray_switch.setChecked(bool(in_tray))
+        _set_switch_checked_silently(self.tray_switch, bool(in_tray))
         self.tray_switch.setEnabled(bool(tray_toggle_enabled))
         if tray_tooltip:
             self.tray_switch.setToolTip(tray_tooltip)
-            tray_label.setToolTip(tray_tooltip)
+            self.tray_label.setToolTip(tray_tooltip)
         self.tray_switch.checkedChanged.connect(
             lambda checked: self.tray_toggled.emit(self.preset_id, bool(checked))
         )
@@ -1533,6 +1551,16 @@ class PresetCard(SimpleCardWidget):
             options_btn.clicked.connect(lambda: self.options_requested.emit(self.preset_id))
             row.addWidget(options_btn)
         layout.addLayout(row)
+
+    def set_tray_state(self, in_tray, tray_toggle_enabled=True, tray_tooltip=""):
+        """就地同步托盘开关状态，不重建卡片，避免触发无关卡片的开关动画。"""
+        in_tray = bool(in_tray)
+        if self.tray_switch.isChecked() != in_tray:
+            _set_switch_checked_silently(self.tray_switch, in_tray)
+        self.tray_switch.setEnabled(bool(tray_toggle_enabled))
+        tooltip = tray_tooltip or ""
+        self.tray_switch.setToolTip(tooltip)
+        self.tray_label.setToolTip(tooltip)
 
     def _make_icon_button(self, icon, tooltip, signal):
         button = TransparentToolButton(icon, self)
@@ -1627,8 +1655,17 @@ class CurrentPresetBanner(QFrame):
             % (background, border)
         )
 
-    def set_preset_name(self, name):
-        self.text_label.setText(f"当前使用的预设「{name}」，修改的内容将保存到预设")
+    def set_preset_name(self, name, hdr_slot=None):
+        slot = hdr_slot.strip().upper() if isinstance(hdr_slot, str) else None
+        if slot == "HDR":
+            text = f"当前使用的预设「{name}」· HDR，画质改动将保存到 HDR 配置"
+        elif slot == "SDR":
+            text = f"当前使用的预设「{name}」· SDR，画质改动将保存到 SDR 配置"
+        else:
+            text = f"当前使用的预设「{name}」，修改的内容将保存到预设"
+        self.text_label.setText(text)
+        if self.isVisible():
+            self._reposition()
 
     def eventFilter(self, obj, event):
         if obj is self.parentWidget() and event.type() == QEvent.Type.Resize:
@@ -1640,7 +1677,9 @@ class CurrentPresetBanner(QFrame):
         parent = self.parentWidget()
         if parent is None:
             return
-        width = min(560, max(320, parent.width() - 120))
+        max_width = max(320, parent.width() - 120)
+        preferred = min(680, max(560, self.sizeHint().width()))
+        width = min(max_width, preferred)
         self.setGeometry((parent.width() - width) // 2, self.TOP_OFFSET,
                          width, self.height())
 

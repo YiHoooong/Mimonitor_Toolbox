@@ -769,6 +769,53 @@ class CurrentPresetBannerTests(unittest.TestCase):
         banner.set_preset_name("测试")
         self.assertLessEqual(len(banner.text_label.text()), 30)
 
+    def test_hdr_and_sdr_slot_texts_and_one_arg_compatibility(self):
+        banner = self._banner()
+        banner.set_preset_name("办公")
+        self.assertEqual(
+            banner.text_label.text(),
+            "当前使用的预设「办公」，修改的内容将保存到预设",
+        )
+        banner.set_preset_name("办公", hdr_slot="HDR")
+        self.assertEqual(
+            banner.text_label.text(),
+            "当前使用的预设「办公」· HDR，画质改动将保存到 HDR 配置",
+        )
+        banner.set_preset_name("办公", hdr_slot=" sdr ")
+        self.assertEqual(
+            banner.text_label.text(),
+            "当前使用的预设「办公」· SDR，画质改动将保存到 SDR 配置",
+        )
+        banner.set_preset_name("办公", hdr_slot=None)
+        self.assertEqual(
+            banner.text_label.text(),
+            "当前使用的预设「办公」，修改的内容将保存到预设",
+        )
+        banner.set_preset_name("办公", hdr_slot="unknown")
+        self.assertEqual(
+            banner.text_label.text(),
+            "当前使用的预设「办公」，修改的内容将保存到预设",
+        )
+
+    def test_visible_banner_repositions_on_slot_update_within_bounds(self):
+        banner = self._banner()
+        parent = banner.parentWidget()
+        parent.show()
+        self.addCleanup(parent.close)
+        banner.set_preset_name("测试预设名称", hdr_slot=None)
+        banner.show_banner()
+        _qt_application.processEvents()
+        banner.set_preset_name("测试预设名称", hdr_slot="HDR")
+        self.assertGreaterEqual(banner.width(), 560)
+        self.assertLessEqual(banner.width(), 680)
+        self.assertEqual(banner.x(), (parent.width() - banner.width()) // 2)
+
+        parent.resize(480, 400)
+        _qt_application.processEvents()
+        banner.set_preset_name("测试预设名称", hdr_slot="SDR")
+        self.assertLessEqual(banner.width(), 360)
+        self.assertGreaterEqual(banner.width(), 320)
+
     def test_text_is_centered_by_stretches_on_both_sides(self):
         banner = self._banner()
         layout = banner.layout()

@@ -1,6 +1,7 @@
 """显示器控制、快捷键和 HDR/模式记忆功能。"""
 
 import contextlib
+import inspect
 import time
 
 from PyQt6.QtCore import QTimer, Qt
@@ -39,6 +40,7 @@ from .core import (
     load_settings,
     memc_jni_key_for_mode,
     normalize_sound_output_value,
+    normalize_tray_preset_ids,
     parse_hdmi_edid_flags,
     parse_hdmi_edid_int,
     parse_sound_output_value,
@@ -53,13 +55,19 @@ from .presets import (
     BASELINE_PRESET_ID,
     PICTURE_ITEMS,
     apply_preset,
+    compose_preset_values,
     default_preset_options,
+    filter_hdr_picture_values,
     filter_values_by_preset_options,
     find_active_task,
     find_preset,
+    is_picture_setting_key,
     missing_keys,
     new_id,
     normalize_preset_options,
+    resolve_preset_picture_mode,
+    setting_option_group,
+    split_preset_values,
     unique_name,
 )
 from .widgets import LoadingSpinner, OverlayResizeFilter, warning_hint_style
@@ -157,6 +165,11 @@ class DisplayFeaturesMixin:
         self._hdr_last_state = None
         self._hdr_state_source = None
         self._hdr_windows_state = None
+        self._hdr_last_known_primary_mode = None
+        self._hdr_mode_follow_pending = None
+        self._hdr_preset_slot_pending = None
+        self._hdr_preset_slot_seq = 0
+        self._hdr_memory_force_apply = False
         self._display_last_mode = None
         self._display_change_refresh_suppress_until = 0.0
         self._display_change_refresh_pending_reason = "Windows 显示变化"
@@ -168,6 +181,12 @@ class DisplayFeaturesMixin:
         self._hdr_memory_apply_timer = QTimer(self)
         self._hdr_memory_apply_timer.setSingleShot(True)
         self._hdr_memory_apply_timer.timeout.connect(self._apply_hdr_memory_for_current_state)
+        self._hdr_mode_follow_timer = QTimer(self)
+        self._hdr_mode_follow_timer.setSingleShot(True)
+        self._hdr_mode_follow_timer.timeout.connect(self._apply_hdr_picture_mode_follow)
+        self._hdr_preset_slot_timer = QTimer(self)
+        self._hdr_preset_slot_timer.setSingleShot(True)
+        self._hdr_preset_slot_timer.timeout.connect(self._apply_hdr_preset_slot)
         self._hdr_picture_refresh_timer = QTimer(self)
         self._hdr_picture_refresh_timer.setSingleShot(True)
         self._hdr_picture_refresh_timer.timeout.connect(
@@ -888,7 +907,8 @@ class DisplayFeaturesMixin:
             child.deleteLater()
 
     def _apply_picture_values(self, values, label, before_apply=None,
-                              on_finished=None, quiet=False, options=None):
+                              on_finished=None, quiet=False, options=None,
+                              is_hdr=None):
         """把一组画面值按固定顺序写进设备（预设应用与快照恢复共用）。
 
         `before_apply(snapshot)` 非 None 时，表示这是一次"覆盖式"应用：会先在
@@ -906,15 +926,25 @@ class DisplayFeaturesMixin:
                 return
         elif not self.check_connection():
             return
+        effective_is_hdr = (
+            self._current_hdr_signal_state() if is_hdr is None else bool(is_hdr)
+        )
         seconds = self._preset_suppress_seconds()
         preset_busy_deadline = time.monotonic() + seconds
         self._preset_apply_busy_deadline = preset_busy_deadline
         self._mark_adb_busy(seconds)
         self._suppress_display_change_refresh(seconds)
         self._local_dimming_memory_suppress_until = preset_busy_deadline
+        cancel_follow = getattr(self, "_cancel_pending_hdr_mode_follow", None)
+        if callable(cancel_follow):
+            cancel_follow()
+        cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+        if callable(cancel_slot):
+            cancel_slot()
         sync_timer = getattr(self, "_preset_sync_timer", None)
         if sync_timer is not None and callable(getattr(sync_timer, "stop", None)):
             sync_timer.stop()
+        self._preset_sync_dirty = False
         self._show_preset_switching_overlay()
         outcome = {}
 
@@ -922,7 +952,12 @@ class DisplayFeaturesMixin:
             with self.adb.transaction():
                 if before_apply is not None:
                     before_apply(self._read_picture_values())
-                outcome["result"] = apply_preset(self.adb, values, options=options)
+                outcome["result"] = apply_preset(
+                    self.adb,
+                    values,
+                    options=options,
+                    is_hdr=effective_is_hdr,
+                )
 
         def success():
             self._release_preset_apply_guards(preset_busy_deadline)
@@ -938,8 +973,27 @@ class DisplayFeaturesMixin:
             failed_keys = set()
             for name, _error in result.failed:
                 failed_keys.update(_PRESET_LABEL_KEYS.get(name, ()))
-            applied_values = {k: v for k, v in values.items() if k not in failed_keys}
+            skipped_keys = set()
+            for name, _reason in result.skipped:
+                skipped_keys.update(_PRESET_LABEL_KEYS.get(name, ()))
+            applied_values = {
+                k: v for k, v in values.items()
+                if k not in failed_keys and k not in skipped_keys
+            }
+            if "picture_mode" in applied_values:
+                routed_mode = resolve_preset_picture_mode(
+                    values,
+                    is_hdr=effective_is_hdr,
+                )
+                if routed_mode is not None:
+                    applied_values["picture_mode"] = routed_mode
             self.current_vals.update(applied_values)
+            if "picture_mode" in applied_values:
+                self.current_vals.pop("picture_preset_scenario", None)
+                self._record_stable_primary_picture_mode(
+                    applied_values["picture_mode"],
+                    hdr_state=effective_is_hdr,
+                )
             if SOUND_OUTPUT_SETTINGS_KEY in applied_values:
                 sound_val = normalize_sound_output_value(applied_values[SOUND_OUTPUT_SETTINGS_KEY])
                 if sound_val is not None:
@@ -1009,12 +1063,46 @@ class DisplayFeaturesMixin:
             return
         self._refresh_pages(("picturePage", "gamePage", "sourcePage", "lightPage"), force=True)
 
-    def _store_preset_snapshot(self, values, source):
-        return update_settings({"preset_snapshot": {
+    def _store_preset_snapshot(self, values, source, *, is_hdr=None):
+        """保存「无预设」基线快照，按当前 SDR/HDR 信号态对称更新对应槽位并保留另一槽位。"""
+        values = values if isinstance(values, dict) else {}
+        if is_hdr is not None:
+            in_hdr = bool(is_hdr)
+        elif isinstance(getattr(self, "_hdr_windows_state", None), bool):
+            in_hdr = self._hdr_windows_state
+        elif "picture_mode" in values:
+            in_hdr = is_hdr_tone_mapping_picture_mode(values.get("picture_mode"))
+        else:
+            in_hdr = False
+
+        existing = load_settings().get("preset_snapshot")
+        existing = existing if isinstance(existing, dict) else {}
+        prev_sdr_pic, _ = split_preset_values(existing.get("values") or {})
+        prev_hdr_pic = filter_hdr_picture_values(existing.get("hdr_values") or {})
+        if (
+            prev_sdr_pic
+            and not prev_hdr_pic
+            and is_hdr_tone_mapping_picture_mode(prev_sdr_pic.get("picture_mode"))
+        ):
+            prev_hdr_pic = prev_sdr_pic
+            prev_sdr_pic = {}
+
+        pic_vals, shared_vals = split_preset_values(values)
+        if in_hdr:
+            snap_values = {**prev_sdr_pic, **shared_vals}
+            snap_hdr_values = pic_vals
+        else:
+            snap_values = {**shared_vals, **pic_vals}
+            snap_hdr_values = prev_hdr_pic
+
+        snapshot_payload = {
             "source": source,
-            "values": values,
+            "values": snap_values,
             "at": time.strftime("%Y-%m-%d %H:%M:%S"),
-        }})
+        }
+        if snap_hdr_values:
+            snapshot_payload["hdr_values"] = snap_hdr_values
+        return update_settings({"preset_snapshot": snapshot_payload})
 
     def active_preset_id(self):
         """当前正在使用的预设 id；None 表示「无预设」。"""
@@ -1042,25 +1130,86 @@ class DisplayFeaturesMixin:
         if page is not None and hasattr(self, "stackedWidget"):
             self.stackedWidget.setCurrentWidget(page)
 
+    def _invoke_apply_picture_values(self, *args, is_hdr=None, **kwargs):
+        """调用 `_apply_picture_values`，仅在目标签名支持时传入扩展关键字参数（兼容轻量测试替身）。"""
+        fn = self._apply_picture_values
+        try:
+            params = inspect.signature(fn).parameters
+            accepts_var_kw = any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            params = None
+            accepts_var_kw = True
+        if is_hdr is not None and (accepts_var_kw or (params is not None and "is_hdr" in params)):
+            kwargs["is_hdr"] = is_hdr
+        if "options" in kwargs and not accepts_var_kw and params is not None and "options" not in params:
+            kwargs.pop("options")
+        return fn(*args, **kwargs)
+
+    @staticmethod
+    def _preset_has_slot_picture(preset, *, is_hdr, options=None):
+        """判断预设在指定 SDR/HDR 信号态下是否存有完整画面参数槽位。"""
+        if not isinstance(preset, dict):
+            return False
+        opts = normalize_preset_options(options if options is not None else preset.get("options"))
+        if not opts.get("picture", True):
+            return False
+        sdr_pic, _ = split_preset_values(
+            filter_values_by_preset_options(preset.get("values") or {}, opts)
+        )
+        hdr_pic = filter_hdr_picture_values(preset.get("hdr_values") or {}, opts)
+        legacy_hdr_in_values = (
+            bool(sdr_pic)
+            and not hdr_pic
+            and is_hdr_tone_mapping_picture_mode(sdr_pic.get("picture_mode"))
+        )
+        if is_hdr:
+            return bool(hdr_pic) or legacy_hdr_in_values
+        return bool(sdr_pic) and not legacy_hdr_in_values
+
     def apply_preset_by_id(self, preset_id):
         """套用一个预设，并把它记为「当前预设」。"""
         preset = find_preset(load_settings().get("presets") or [], preset_id)
         if preset is None:
             self.log("预设不存在或已被删除")
             return
+        effective_is_hdr = self._current_hdr_signal_state()
         options = preset.get("options")
-        values = filter_values_by_preset_options(preset.get("values") or {}, options)
+        opts = normalize_preset_options(options)
+        values = compose_preset_values(preset, is_hdr=effective_is_hdr, options=options)
         name = preset.get("name") or preset_id
-        missing = missing_keys(values, options=options)
+        slot_has_picture = self._preset_has_slot_picture(
+            preset, is_hdr=effective_is_hdr, options=options
+        )
+        missing = missing_keys(values, options=options) if slot_has_picture else []
         if missing:
             emit_detail_log(self, f"预设「{name}」缺 {len(missing)} 项（{'、'.join(missing)}），只应用已有的项")
         # 只有从「无预设」切进预设时才更新那份值 —— 预设之间互切不该覆盖它，
         # 否则「无预设」就不再是"套预设之前"的那套设置了。
-        leaving_baseline = not self.active_preset_id()
+        active_id = self.active_preset_id()
+        leaving_baseline = not active_id
+        pending_sync_preset_id = (
+            active_id
+            if active_id and active_id != preset_id and self._has_pending_preset_sync()
+            else None
+        )
 
         def remember(snapshot):
             if leaving_baseline:
                 self._store_preset_snapshot(snapshot, name)
+            elif pending_sync_preset_id:
+                try:
+                    self._flush_pending_preset_sync_with_snapshot(
+                        pending_sync_preset_id,
+                        snapshot,
+                        is_hdr=effective_is_hdr,
+                    )
+                except Exception as exc:
+                    emit_detail_log(
+                        self,
+                        f"切换预设前保存「{pending_sync_preset_id}」待同步改动失败：{exc}",
+                    )
 
         def finished(result):
             if result is None:
@@ -1068,40 +1217,265 @@ class DisplayFeaturesMixin:
             update_settings({"active_preset_id": preset_id})
             self._refresh_preset_views()
 
+        apply_options = options
+        if opts.get("picture", True) and not slot_has_picture and not any(
+            is_picture_setting_key(key) for key in values
+        ):
+            apply_options = {**opts, "picture": False}
         extra = (
-            {"options": options}
-            if options is not None and not all(normalize_preset_options(options).values())
+            {"options": apply_options}
+            if apply_options is not None and not all(normalize_preset_options(apply_options).values())
             else {}
         )
-        self._apply_picture_values(values, f"应用预设「{name}」",
-                                   before_apply=remember, on_finished=finished,
-                                   **extra)
+        self._invoke_apply_picture_values(
+            values,
+            f"应用预设「{name}」",
+            before_apply=remember,
+            on_finished=finished,
+            is_hdr=effective_is_hdr,
+            **extra,
+        )
 
     def restore_preset_snapshot(self):
-        """退回「无预设」：有快照时还原成套预设之前的值，无快照时直接退出当前预设。"""
+        """退回「无预设」：有快照时按当前 SDR/HDR 信号态还原对应槽位，无快照时直接退出当前预设。"""
+        active_id = self.active_preset_id()
+        pending_sync_preset_id = (
+            active_id
+            if active_id and self._has_pending_preset_sync()
+            else None
+        )
+        sync_timer = getattr(self, "_preset_sync_timer", None)
+        if sync_timer is not None and callable(getattr(sync_timer, "stop", None)):
+            sync_timer.stop()
+        self._preset_sync_dirty = False
+        cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+        if callable(cancel_slot):
+            cancel_slot()
         snapshot = load_settings().get("preset_snapshot")
-        if not isinstance(snapshot, dict) or not snapshot.get("values"):
-            if self.active_preset_id():
+        has_any = isinstance(snapshot, dict) and (
+            bool(snapshot.get("values")) or bool(snapshot.get("hdr_values"))
+        )
+        if not has_any:
+            if active_id:
                 update_settings({"active_preset_id": None})
                 self.log("已退出当前预设，切回「无预设」")
                 self._refresh_preset_views()
+                sync_ld = getattr(self, "_sync_ld_device_suspended", None)
+                if callable(sync_ld):
+                    sync_ld()
                 return
             self.log("还没有可退回的状态")
             return
+
+        effective_is_hdr = self._current_hdr_signal_state()
+        restore_values = compose_preset_values(snapshot, is_hdr=effective_is_hdr)
+        if not restore_values:
+            if active_id:
+                update_settings({"active_preset_id": None})
+                self.log("已退出当前预设，切回「无预设」")
+                self._refresh_preset_views()
+                sync_ld = getattr(self, "_sync_ld_device_suspended", None)
+                if callable(sync_ld):
+                    sync_ld()
+                return
+            self.log("还没有可退回的状态")
+            return
+
+        before_apply = None
+        if pending_sync_preset_id:
+            def before_apply(live_snapshot):
+                try:
+                    self._flush_pending_preset_sync_with_snapshot(
+                        pending_sync_preset_id,
+                        live_snapshot,
+                        is_hdr=effective_is_hdr,
+                    )
+                except Exception as exc:
+                    emit_detail_log(
+                        self,
+                        f"退回「无预设」前保存「{pending_sync_preset_id}」待同步改动失败：{exc}",
+                    )
 
         def finished(result):
             if result is None:
                 return
             update_settings({"active_preset_id": None})
             self._refresh_preset_views()
+            sync_ld = getattr(self, "_sync_ld_device_suspended", None)
+            if callable(sync_ld):
+                sync_ld()
 
-        self._apply_picture_values(snapshot["values"], "退回无预设", on_finished=finished)
+        extra = {}
+        if not any(is_picture_setting_key(key) for key in restore_values):
+            extra["options"] = {**default_preset_options(), "picture": False}
+        self._invoke_apply_picture_values(
+            restore_values,
+            "恢复为「无预设」",
+            before_apply=before_apply,
+            on_finished=finished,
+            is_hdr=effective_is_hdr,
+            **extra,
+        )
 
     def has_preset_snapshot(self):
         snapshot = load_settings().get("preset_snapshot")
-        return bool(isinstance(snapshot, dict) and snapshot.get("values"))
+        return bool(
+            isinstance(snapshot, dict)
+            and (snapshot.get("values") or snapshot.get("hdr_values"))
+        )
+
+    def delete_preset_by_id(self, preset_id):
+        """删除指定预设；若删除的是当前生效预设，立即退回「无预设」并在已连接且有快照时还原设备。"""
+        settings = load_settings()
+        raw_presets = settings.get("presets")
+        presets_list = raw_presets if isinstance(raw_presets, list) else []
+        preset = find_preset(presets_list, preset_id)
+        if preset is None:
+            return False
+        name = preset.get("name") or preset_id
+        was_active = self.active_preset_id() == preset_id
+        if was_active:
+            sync_timer = getattr(self, "_preset_sync_timer", None)
+            if sync_timer is not None and callable(getattr(sync_timer, "stop", None)):
+                sync_timer.stop()
+            self._preset_sync_dirty = False
+            cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+            if callable(cancel_slot):
+                cancel_slot()
+        presets = [
+            item for item in presets_list
+            if not (isinstance(item, dict) and item.get("id") == preset_id)
+        ]
+        tray_ids = [
+            item for item in normalize_tray_preset_ids(settings.get("tray_presets"), presets)
+            if item != preset_id
+        ]
+        changes = {"presets": presets, "tray_presets": tray_ids}
+        if was_active:
+            changes["active_preset_id"] = None
+        update_settings(changes)
+        self.log(f"已删除预设「{name}」")
+        self._refresh_preset_views()
+        if was_active:
+            sync_ld = getattr(self, "_sync_ld_device_suspended", None)
+            if callable(sync_ld):
+                sync_ld()
+            if self.has_preset_snapshot() and getattr(self, "adb_connected", False):
+                self.restore_preset_snapshot()
+        return True
 
     # ===== 改动自动写回当前预设 =====
+
+    def _has_pending_preset_sync(self):
+        """当前是否存在尚未落盘的预设改动（去抖定时器未触发或脏标记未清）。"""
+        if getattr(self, "_preset_sync_dirty", False):
+            return True
+        sync_timer = getattr(self, "_preset_sync_timer", None)
+        is_active = getattr(sync_timer, "isActive", None)
+        return bool(callable(is_active) and is_active())
+
+    @staticmethod
+    def _preset_has_saved_group_keys(preset, group_id):
+        """判断预设中是否已存有指定功能大项的键值（含 HDR 画面槽位）。"""
+        if not isinstance(preset, dict):
+            return False
+        values = preset.get("values") or {}
+        if any(setting_option_group(key) == group_id for key in values):
+            return True
+        if group_id == "picture":
+            hdr_values = preset.get("hdr_values") or {}
+            if any(is_picture_setting_key(key) for key in hdr_values):
+                return True
+        return False
+
+    def _flush_pending_preset_sync_with_snapshot(self, preset_id, snapshot_values, *, is_hdr=None):
+        """将一份设备快照按预设选项与 SDR/HDR 槽位规则写回指定预设。
+
+        仅更新已启用大项对应的键值，保留未启用大项此前保存的值（含 SDR/HDR 画面槽位）。
+        返回 True 表示预设内容有变更并已落盘，False 表示无需写入或未找到预设。
+        """
+        self._preset_sync_dirty = False
+        if not preset_id or not isinstance(snapshot_values, dict) or not snapshot_values:
+            return False
+        presets = load_settings().get("presets") or []
+        preset = find_preset(presets, preset_id)
+        if preset is None:
+            return False
+        opts = normalize_preset_options(preset.get("options"))
+        filtered = filter_values_by_preset_options(snapshot_values, opts)
+        if is_hdr is not None:
+            in_hdr = bool(is_hdr)
+        else:
+            win_state = getattr(self, "_hdr_windows_state", None)
+            if isinstance(win_state, bool):
+                in_hdr = win_state
+            elif "picture_mode" in snapshot_values:
+                in_hdr = is_hdr_tone_mapping_picture_mode(snapshot_values.get("picture_mode"))
+            else:
+                in_hdr = False
+
+        enabled_pic_vals, enabled_shared_vals = split_preset_values(filtered)
+        prev_values = dict(preset.get("values") or {})
+        prev_hdr_values = dict(preset.get("hdr_values") or {})
+
+        preserved_disabled_values = {
+            key: val for key, val in prev_values.items()
+            if not opts.get(setting_option_group(key), True)
+        }
+        prev_enabled_values = {
+            key: val for key, val in prev_values.items()
+            if opts.get(setting_option_group(key), True)
+        }
+        prev_enabled_sdr_pic, _prev_enabled_shared = split_preset_values(prev_enabled_values)
+
+        if not opts.get("picture", True):
+            new_values = {**preserved_disabled_values, **enabled_shared_vals}
+            new_hdr_values = dict(prev_hdr_values)
+        elif in_hdr:
+            if (
+                prev_enabled_sdr_pic
+                and not prev_hdr_values
+                and is_hdr_tone_mapping_picture_mode(prev_enabled_sdr_pic.get("picture_mode"))
+            ):
+                prev_enabled_sdr_pic = {}
+            new_values = {
+                **preserved_disabled_values,
+                **prev_enabled_sdr_pic,
+                **enabled_shared_vals,
+            }
+            new_hdr_values = enabled_pic_vals
+        else:
+            new_values = {
+                **preserved_disabled_values,
+                **enabled_shared_vals,
+                **enabled_pic_vals,
+            }
+            new_hdr_values = dict(prev_hdr_values)
+
+        had_hdr_key = "hdr_values" in preset
+        will_have_hdr_key = bool(new_hdr_values)
+        if (
+            prev_values == new_values
+            and prev_hdr_values == new_hdr_values
+            and had_hdr_key == will_have_hdr_key
+        ):
+            return False
+
+        preset["values"] = new_values
+        if new_hdr_values:
+            preset["hdr_values"] = new_hdr_values
+        else:
+            preset.pop("hdr_values", None)
+        update_settings({"presets": presets})
+
+        name = preset.get("name") or preset_id
+        if opts.get("picture", True) and in_hdr:
+            self.log(f"已把当前设置保存进预设「{name}」（HDR）")
+        elif opts.get("picture", True) and prev_hdr_values:
+            self.log(f"已把当前设置保存进预设「{name}」（SDR）")
+        else:
+            self.log(f"已把当前设置保存进预设「{name}」")
+        return True
 
     def _note_picture_change(self):
         """画面设置被改动后，把结果同步进当前预设。
@@ -1110,6 +1484,7 @@ class DisplayFeaturesMixin:
         """
         if not self.active_preset_id():
             return
+        self._preset_sync_dirty = True
         timer = getattr(self, "_preset_sync_timer", None)
         if timer is not None:
             timer.start()      # 单发定时器，重复 start 会把触发时间往后推（去抖）
@@ -1118,6 +1493,7 @@ class DisplayFeaturesMixin:
         """回读设备当前值并写进当前预设，让预设始终等于设备实际状态。"""
         preset_id = self.active_preset_id()
         if not preset_id:
+            self._preset_sync_dirty = False
             return
         if getattr(self, "_cleanup_done", False) or not getattr(self, "adb_connected", False):
             return
@@ -1135,17 +1511,8 @@ class DisplayFeaturesMixin:
             values = captured.get("values") or {}
             if not values:
                 return
-            presets = load_settings().get("presets") or []
-            preset = find_preset(presets, preset_id)
-            if preset is None:
-                return
-            filtered = filter_values_by_preset_options(values, preset.get("options"))
-            if preset.get("values") == filtered:
-                return
-            preset["values"] = filtered
-            update_settings({"presets": presets})
-            self.log(f"已把当前设置保存进预设「{preset.get('name')}」")
-            self._refresh_preset_views()
+            if self._flush_pending_preset_sync_with_snapshot(preset_id, values):
+                self._refresh_preset_views()
 
         self._run_adb_action("保存到当前预设", operation, success)
 
@@ -1167,7 +1534,26 @@ class DisplayFeaturesMixin:
             return
         # 画面页那行「当前预设：X」撤掉了，那句「改动会自动保存进它」挪到这里 ——
         # 否则用户不知道改动去哪了
-        banner.set_preset_name(preset.get("name") or preset.get("id"))
+        name = preset.get("name") or preset.get("id")
+        opts = normalize_preset_options(preset.get("options"))
+        win_state = getattr(self, "_hdr_windows_state", None)
+        if opts.get("picture", True) and isinstance(win_state, bool):
+            hdr_slot = "HDR" if win_state else "SDR"
+        else:
+            hdr_slot = None
+        set_name = banner.set_preset_name
+        accepts_hdr_slot = False
+        try:
+            params = inspect.signature(set_name).parameters
+            accepts_hdr_slot = "hdr_slot" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            )
+        except (TypeError, ValueError):
+            accepts_hdr_slot = False
+        if accepts_hdr_slot:
+            set_name(name, hdr_slot=hdr_slot)
+        else:
+            set_name(name)
         banner.show_banner()
 
     def _goto_picture_page(self):
@@ -1177,20 +1563,37 @@ class DisplayFeaturesMixin:
         self.stackedWidget.setCurrentWidget(page)
 
     def update_preset_options(self, preset_id, options):
-        """更新指定预设的大项范围：取消勾选的大项会从该预设 values 中移除。"""
+        """更新指定预设的大项范围：只改 options，不删除已保存的 values / hdr_values。"""
         presets = load_settings().get("presets") or []
         preset = find_preset(presets, preset_id)
         if preset is None:
             self.log("预设不存在或已被删除")
             return
+        prev_options = normalize_preset_options(preset.get("options"))
         normalized = normalize_preset_options(options)
         preset["options"] = normalized
-        preset["values"] = filter_values_by_preset_options(preset.get("values") or {}, normalized)
         update_settings({"presets": presets})
+        if self.active_preset_id() == preset_id and not normalized.get("picture", True):
+            cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+            if callable(cancel_slot):
+                cancel_slot()
         self.log(f"已更新预设「{preset.get('name') or preset_id}」的保存选项")
         self._refresh_preset_views()
-        if self.active_preset_id() == preset_id and getattr(self, "adb_connected", False):
-            self._note_picture_change()
+        if (
+            self.active_preset_id() == preset_id
+            and normalized != prev_options
+            and getattr(self, "adb_connected", False)
+        ):
+            newly_enabled = [
+                group_id
+                for group_id, enabled in normalized.items()
+                if enabled and not prev_options.get(group_id, True)
+            ]
+            if any(
+                not self._preset_has_saved_group_keys(preset, group_id)
+                for group_id in newly_enabled
+            ):
+                self._note_picture_change()
 
     def create_preset_from_current(self, name):
         """新建预设：以**当前设备设置**为内容创建，并立刻切为当前预设。
@@ -1214,16 +1617,36 @@ class DisplayFeaturesMixin:
             presets = load_settings().get("presets") or []
             final_name = unique_name(presets, name)
             created_id = new_id(presets, "preset")
-            presets.append({
-                "id": created_id,
-                "name": final_name,
-                "values": values,
-                "options": default_preset_options(),
-            })
+            win_state = getattr(self, "_hdr_windows_state", None)
+            if isinstance(win_state, bool):
+                in_hdr = win_state
+            elif "picture_mode" in values:
+                in_hdr = is_hdr_tone_mapping_picture_mode(values.get("picture_mode"))
+            else:
+                in_hdr = self._current_hdr_signal_state()
+            if in_hdr:
+                pic_vals, shared_vals = split_preset_values(values)
+                entry = {
+                    "id": created_id,
+                    "name": final_name,
+                    "values": shared_vals,
+                    "options": default_preset_options(),
+                }
+                if pic_vals:
+                    entry["hdr_values"] = pic_vals
+            else:
+                entry = {
+                    "id": created_id,
+                    "name": final_name,
+                    "values": values,
+                    "options": default_preset_options(),
+                }
+            presets.append(entry)
             if leaving_baseline:
-                self._store_preset_snapshot(dict(values), final_name)
+                self._store_preset_snapshot(dict(values), final_name, is_hdr=in_hdr)
             update_settings({"presets": presets, "active_preset_id": created_id})
-            self.log(f"已新建预设「{final_name}」，共 {len(values)} 项")
+            slot_suffix = "（HDR）" if in_hdr else ""
+            self.log(f"已新建预设「{final_name}」{slot_suffix}，共 {len(values)} 项")
             self._refresh_preset_views()
             self._goto_picture_page()
 
@@ -1244,6 +1667,7 @@ class DisplayFeaturesMixin:
 
         # 改动写回当前预设的去抖定时器：滑条松手到真正回读之间留一段，
         # 免得连点几个控件就来回读好几次设备。
+        self._preset_sync_dirty = False
         self._preset_sync_timer = QTimer(self)
         self._preset_sync_timer.setSingleShot(True)
         self._preset_sync_timer.setInterval(1200)
@@ -1307,26 +1731,59 @@ class DisplayFeaturesMixin:
         return is_hdr_tone_mapping_picture_mode(
             DisplayFeaturesMixin._active_picture_scene_mode(self))
 
+    def _current_hdr_signal_state(self):
+        """当前显示信号的 SDR/HDR 状态：优先采信 Windows HDR 状态，未知时回退当前面板场景。"""
+        win_state = getattr(self, "_hdr_windows_state", None)
+        if isinstance(win_state, bool):
+            return win_state
+        scene_checker = getattr(self, "_scene_is_hdr", None)
+        if callable(scene_checker):
+            return bool(scene_checker())
+        return bool(DisplayFeaturesMixin._scene_is_hdr(self))
+
     def _start_auto_task(self, task, previous_task_id=None):
         preset_id = task.get("preset_id")
         window = f"（{task.get('start')}-{task.get('end')}）"
+        effective_is_hdr = self._current_hdr_signal_state()
         if preset_id == BASELINE_PRESET_ID:
             # 「无预设」也能排任务：这段时间内不使用任何预设，退回套预设之前的值
-            values = (load_settings().get("preset_snapshot") or {}).get("values") or {}
+            snapshot = load_settings().get("preset_snapshot")
+            has_snap = isinstance(snapshot, dict) and (
+                bool(snapshot.get("values")) or bool(snapshot.get("hdr_values"))
+            )
+            values = (
+                compose_preset_values(snapshot, is_hdr=effective_is_hdr)
+                if has_snap
+                else {}
+            )
             if not values:
                 self.log(f"自动任务{window}要改用「无预设」，但还没有可退回的状态")
                 return
             name = "无预设"
             label = "自动任务：改用无预设"
             target_active = None
-            target_options = None
+            target_options = (
+                {**default_preset_options(), "picture": False}
+                if not any(is_picture_setting_key(key) for key in values)
+                else None
+            )
         else:
             preset = find_preset(load_settings().get("presets") or [], preset_id)
             if preset is None:
                 self.log(f"自动任务{window}引用的预设已不存在")
                 return
             target_options = preset.get("options")
-            values = filter_values_by_preset_options(preset.get("values") or {}, target_options)
+            opts = normalize_preset_options(target_options)
+            values = compose_preset_values(
+                preset, is_hdr=effective_is_hdr, options=target_options
+            )
+            slot_has_picture = self._preset_has_slot_picture(
+                preset, is_hdr=effective_is_hdr, options=target_options
+            )
+            if opts.get("picture", True) and not slot_has_picture and not any(
+                is_picture_setting_key(key) for key in values
+            ):
+                target_options = {**opts, "picture": False}
             name = preset.get("name") or preset_id
             label = f"自动任务：{name}"
             target_active = preset_id
@@ -1370,12 +1827,13 @@ class DisplayFeaturesMixin:
             if target_options is not None and not all(normalize_preset_options(target_options).values())
             else {}
         )
-        self._apply_picture_values(
+        self._invoke_apply_picture_values(
             values,
             label,
             before_apply=None if carried_snapshot is not None else remember,
             on_finished=finished,
             quiet=True,
+            is_hdr=effective_is_hdr,
             **extra,
         )
 
@@ -1664,6 +2122,20 @@ class DisplayFeaturesMixin:
 
     def _hdr_memory_enabled(self):
         return bool(load_settings().get("hdr_sdr_local_dimming_enabled", False))
+
+    def _hdr_picture_mode_follow_enabled(self):
+        return bool(load_settings().get("hdr_picture_mode_follow_enabled", False))
+
+    def _toggle_hdr_picture_mode_follow(self, state):
+        enabled = self._is_checked_state(state)
+        update_settings({"hdr_picture_mode_follow_enabled": enabled})
+        if enabled:
+            self._record_stable_primary_picture_mode()
+        else:
+            cancel_follow = getattr(self, "_cancel_pending_hdr_mode_follow", None)
+            if callable(cancel_follow):
+                cancel_follow()
+        self.log(f"HDR 切换时跟随当前模式组: {'开启' if enabled else '关闭'}")
 
     def _close_behavior_is_direct_exit(self):
         return load_settings().get("close_behavior", "tray") == "exit"
@@ -2144,6 +2616,12 @@ class DisplayFeaturesMixin:
             self._hdr_last_state = None
             self._hdr_state_source = None
             self._display_last_mode = None
+            cancel_follow = getattr(self, "_cancel_pending_hdr_mode_follow", None)
+            if callable(cancel_follow):
+                cancel_follow()
+            cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+            if callable(cancel_slot):
+                cancel_slot()
             self._hdr_windows_state = self._query_windows_hdr_state()
             if self._hdr_windows_state is None:
                 self._update_hdr_memory_status_label("Windows HDR 状态未知")
@@ -2164,7 +2642,16 @@ class DisplayFeaturesMixin:
             self._hdr_windows_state = None
             self._hdr_last_state = None
             self._hdr_state_source = None
+            cancel_follow = getattr(self, "_cancel_pending_hdr_mode_follow", None)
+            if callable(cancel_follow):
+                cancel_follow()
+            cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+            if callable(cancel_slot):
+                cancel_slot()
             self._update_hdr_memory_status_label("Windows HDR 状态未知")
+            update_banner = getattr(self, "_update_preset_banner", None)
+            if callable(update_banner):
+                update_banner()
         else:
             self._on_hdr_memory_state_detected(win_state, "Windows HDR")
 
@@ -2191,12 +2678,479 @@ class DisplayFeaturesMixin:
         self._hdr_windows_state = state
         self._reconcile_hdr_memory_state(source)
 
+    def _record_stable_primary_picture_mode(self, mode=None, *, hdr_state=None):
+        """在 HDR 状态稳定时记录当前归属的主模式组（14/10/9），防止固件抢先切模式冲掉切前状态。"""
+        if mode is None:
+            current_vals = getattr(self, "current_vals", {})
+            mode = current_vals.get("picture_mode")
+            if mode in (None, "", "null", "N/A", 0, "0"):
+                mode = DisplayFeaturesMixin._active_picture_scene_mode(self)
+        if mode is None or isinstance(mode, (bool, float)):
+            return
+        try:
+            mode_int = int(str(mode).strip()) if isinstance(mode, str) else int(mode)
+        except (TypeError, ValueError):
+            return
+        if mode_int == 0:
+            return
+        state = getattr(self, "_hdr_last_state", None) if hdr_state is None else hdr_state
+        if isinstance(state, bool) and is_hdr_tone_mapping_picture_mode(mode_int) != state:
+            # 面板已先于 Windows HDR 轮询跳到另一信号池的场景，不覆盖切前主模式记忆
+            return
+        self._hdr_last_known_primary_mode = primary_picture_mode(mode_int)
+
+    def _resolve_pre_switch_primary_mode(self, previous_hdr_state):
+        """在 Windows HDR 状态切换瞬间，尽量还原切换前所在的主模式组（14/10/9）。"""
+        current_vals = getattr(self, "current_vals", {})
+        raw_mode = current_vals.get("picture_mode")
+        if raw_mode in (None, "", "null", "N/A", 0, "0"):
+            raw_mode = DisplayFeaturesMixin._active_picture_scene_mode(self)
+        mode_int = None
+        if raw_mode is not None and not isinstance(raw_mode, (bool, float)):
+            try:
+                mode_int = int(str(raw_mode).strip()) if isinstance(raw_mode, str) else int(raw_mode)
+            except (TypeError, ValueError):
+                mode_int = None
+        if mode_int is not None and mode_int != 0:
+            if not isinstance(previous_hdr_state, bool) or (
+                is_hdr_tone_mapping_picture_mode(mode_int) == previous_hdr_state
+            ):
+                return primary_picture_mode(mode_int)
+        return getattr(self, "_hdr_last_known_primary_mode", None)
+
+    def _resolve_hdr_mode_follow_target(self, is_hdr, pre_switch_primary=None):
+        """计算 Windows HDR/SDR 切换后应自动跟随的目标 picture_mode；无需切换返回 (None, None)。"""
+        if self.memories_suspended_by_preset() or not self._hdr_picture_mode_follow_enabled():
+            return None, None
+        primary = (
+            pre_switch_primary
+            if pre_switch_primary is not None
+            else getattr(self, "_hdr_last_known_primary_mode", None)
+        )
+        if primary is None:
+            return None, None
+        target = resolve_target_picture_mode(primary, is_hdr=bool(is_hdr))
+        if target is None:
+            return None, None
+        return target, "HDR/SDR 模式组跟随"
+
+    def _cancel_pending_hdr_mode_follow(self):
+        self._hdr_mode_follow_pending = None
+        follow_timer = getattr(self, "_hdr_mode_follow_timer", None)
+        if follow_timer is not None and callable(getattr(follow_timer, "stop", None)):
+            follow_timer.stop()
+
+    def _schedule_hdr_picture_mode_follow(self, target, is_hdr, reason, delay_ms=650):
+        self._hdr_mode_follow_pending = {
+            "target": int(target),
+            "is_hdr": bool(is_hdr),
+            "reason": reason,
+        }
+        timer = getattr(self, "_hdr_mode_follow_timer", None)
+        if timer is not None:
+            timer.stop()
+            timer.start(delay_ms)
+        else:
+            QTimer.singleShot(delay_ms, self._apply_hdr_picture_mode_follow)
+
+    def _apply_hdr_picture_mode_follow(self):
+        pending = getattr(self, "_hdr_mode_follow_pending", None)
+        if not pending:
+            return
+        if self.memories_suspended_by_preset() or not self._hdr_picture_mode_follow_enabled():
+            self._hdr_mode_follow_pending = None
+            return
+        if getattr(self, "_cleanup_done", False) or not getattr(self, "adb_connected", False):
+            self._hdr_mode_follow_pending = None
+            return
+        if is_screen_off_online(getattr(self, "current_vals", {})):
+            self._hdr_mode_follow_pending = None
+            return
+        current_hdr = getattr(self, "_hdr_last_state", None)
+        if isinstance(current_hdr, bool) and current_hdr != pending["is_hdr"]:
+            self._hdr_mode_follow_pending = None
+            return
+        if self._adb_channel_busy():
+            self._schedule_hdr_picture_mode_follow(
+                pending["target"],
+                pending["is_hdr"],
+                pending["reason"],
+                delay_ms=400,
+            )
+            return
+
+        self._hdr_mode_follow_pending = None
+        target = int(pending["target"])
+        is_hdr = bool(pending["is_hdr"])
+        reason = pending["reason"]
+        state_name = "HDR" if is_hdr else "SDR"
+        target_label = self._picture_mode_display_name(target)
+        follow_busy_deadline = time.monotonic() + 2.5
+        self._mark_adb_busy(2.5)
+        self._local_dimming_memory_suppress_until = max(
+            getattr(self, "_local_dimming_memory_suppress_until", 0.0),
+            time.monotonic() + 3.0,
+        )
+        outcome = {"written": False}
+
+        def _release_follow_busy():
+            if getattr(self, "_adb_busy_until", 0.0) <= follow_busy_deadline + 0.05:
+                self._adb_busy_until = 0.0
+
+        def _should_reapply_ld():
+            return (
+                self._hdr_memory_enabled()
+                and not self._ld_memory_on_device()
+                and not self.memories_suspended_by_preset()
+            )
+
+        def operation():
+            with self.adb.transaction():
+                live_int = None
+                if hasattr(self.adb, "get"):
+                    try:
+                        live_raw = self.adb.get("picture_mode", check=False)
+                        if live_raw not in (None, "", "null", "N/A"):
+                            live_int = int(str(live_raw).strip())
+                    except Exception:
+                        live_int = None
+                if live_int == target:
+                    outcome["written"] = False
+                    return
+                self.adb.put("picture_mode", str(target), check=True)
+                self.adb.refresh_pq(check=True)
+                outcome["written"] = True
+
+        def success():
+            _release_follow_busy()
+            self.current_vals["picture_mode"] = target
+            self.current_vals.pop("picture_preset_scenario", None)
+            self._record_stable_primary_picture_mode(target, hdr_state=is_hdr)
+            highlight_mode = getattr(self, "_highlight_mode", None)
+            if callable(highlight_mode):
+                highlight_mode(target)
+            if outcome["written"]:
+                self._local_dimming_memory_suppress_until = max(
+                    getattr(self, "_local_dimming_memory_suppress_until", 0.0),
+                    time.monotonic() + 3.0,
+                )
+                self.log(f"{reason}（{state_name}）: 自动切换至 {target_label}")
+                if getattr(self, "osd", None):
+                    self.osd.show_hud(
+                        f"{state_name} 画面模式",
+                        PICTURE_SCENE_NAMES.get(target, str(target)),
+                    )
+                if _should_reapply_ld():
+                    self._hdr_memory_force_apply = True
+                    self._schedule_hdr_memory_apply(delay_ms=500)
+                page_loaded = getattr(self, "_page_loaded", None)
+                if isinstance(page_loaded, set):
+                    page_loaded.discard("picturePage")
+                    page_loaded.discard("gamePage")
+                refresh_timer = getattr(self, "_hdr_picture_refresh_timer", None)
+                if refresh_timer is not None:
+                    refresh_timer.stop()
+                    refresh_timer.start(1500)
+            else:
+                emit_detail_log(self, f"{reason}（{state_name}）: 设备已处于 {target_label}，无需切换")
+                if _should_reapply_ld():
+                    self._schedule_hdr_memory_apply(delay_ms=120)
+
+        def failure():
+            _release_follow_busy()
+            if _should_reapply_ld():
+                self._schedule_hdr_memory_apply(delay_ms=200)
+
+        self._run_adb_action(f"{state_name} 画面模式跟随", operation, success, failure)
+
+    def _resolve_hdr_preset_slot_transition(self, is_hdr):
+        """计算激活预设在 Windows SDR<->HDR 切换时应自动应用的画面槽位。
+
+        返回 `(preset_id, preset_name, pic_values, mode_only)`；无需切换返回 None。
+        """
+        active_id = self.active_preset_id()
+        if not active_id:
+            return None
+        preset = find_preset(load_settings().get("presets") or [], active_id)
+        if preset is None:
+            return None
+        opts = normalize_preset_options(preset.get("options"))
+        if not opts.get("picture", True):
+            return None
+        preset_name = preset.get("name") or active_id
+        state = bool(is_hdr)
+        sdr_pic, _ = split_preset_values(
+            filter_values_by_preset_options(preset.get("values") or {}, opts)
+        )
+        hdr_pic = filter_hdr_picture_values(preset.get("hdr_values") or {}, opts)
+        legacy_hdr_in_values = (
+            bool(sdr_pic)
+            and not hdr_pic
+            and is_hdr_tone_mapping_picture_mode(sdr_pic.get("picture_mode"))
+        )
+        if state:
+            if hdr_pic:
+                return active_id, preset_name, hdr_pic, False
+            if legacy_hdr_in_values:
+                return active_id, preset_name, sdr_pic, False
+            if "picture_mode" in sdr_pic:
+                target = resolve_preset_picture_mode(sdr_pic, is_hdr=True)
+                if target is not None:
+                    return active_id, preset_name, {"picture_mode": target}, True
+            return None
+
+        if sdr_pic and not legacy_hdr_in_values:
+            return active_id, preset_name, sdr_pic, False
+        fallback_pic = hdr_pic or sdr_pic
+        if "picture_mode" in fallback_pic:
+            target = resolve_preset_picture_mode(fallback_pic, is_hdr=False)
+            if target is not None:
+                return active_id, preset_name, {"picture_mode": target}, True
+        return None
+
+    def _cancel_pending_hdr_preset_slot(self):
+        self._hdr_preset_slot_pending = None
+        self._hdr_preset_slot_seq = getattr(self, "_hdr_preset_slot_seq", 0) + 1
+        slot_timer = getattr(self, "_hdr_preset_slot_timer", None)
+        if slot_timer is not None and callable(getattr(slot_timer, "stop", None)):
+            slot_timer.stop()
+
+    def _schedule_hdr_preset_slot_apply(
+        self, preset_id, pic_values, *, is_hdr, preset_name, mode_only=False, delay_ms=650
+    ):
+        seq = getattr(self, "_hdr_preset_slot_seq", 0) + 1
+        self._hdr_preset_slot_seq = seq
+        self._hdr_preset_slot_pending = {
+            "seq": seq,
+            "preset_id": preset_id,
+            "values": dict(pic_values or {}),
+            "is_hdr": bool(is_hdr),
+            "preset_name": preset_name,
+            "mode_only": bool(mode_only),
+        }
+        timer = getattr(self, "_hdr_preset_slot_timer", None)
+        if timer is not None:
+            timer.stop()
+            timer.start(delay_ms)
+        else:
+            QTimer.singleShot(
+                delay_ms,
+                lambda expected_seq=seq: self._apply_hdr_preset_slot(expected_seq),
+            )
+
+    def _apply_hdr_preset_slot(self, expected_seq=None):
+        pending = getattr(self, "_hdr_preset_slot_pending", None)
+        if not pending:
+            return
+        if expected_seq is not None and pending.get("seq") != expected_seq:
+            return
+        if getattr(self, "_cleanup_done", False) or not getattr(self, "adb_connected", False):
+            self._hdr_preset_slot_pending = None
+            return
+        if is_screen_off_online(getattr(self, "current_vals", {})):
+            self._hdr_preset_slot_pending = None
+            return
+        if self.active_preset_id() != pending["preset_id"]:
+            self._hdr_preset_slot_pending = None
+            return
+        if getattr(self, "_hdr_last_state", None) != pending["is_hdr"]:
+            self._hdr_preset_slot_pending = None
+            return
+        preset = find_preset(load_settings().get("presets") or [], pending["preset_id"])
+        if preset is None or not normalize_preset_options(preset.get("options")).get("picture", True):
+            self._hdr_preset_slot_pending = None
+            return
+        if self._adb_channel_busy():
+            self._schedule_hdr_preset_slot_apply(
+                pending["preset_id"],
+                pending["values"],
+                is_hdr=pending["is_hdr"],
+                preset_name=pending["preset_name"],
+                mode_only=pending.get("mode_only", False),
+                delay_ms=400,
+            )
+            return
+
+        self._hdr_preset_slot_pending = None
+        pic_values = dict(pending["values"])
+        is_hdr = bool(pending["is_hdr"])
+        preset_name = pending["preset_name"]
+        mode_only = bool(pending.get("mode_only", False))
+        state_name = "HDR" if is_hdr else "SDR"
+
+        sync_timer = getattr(self, "_preset_sync_timer", None)
+        if sync_timer is not None and callable(getattr(sync_timer, "stop", None)):
+            sync_timer.stop()
+
+        if mode_only:
+            target = int(pic_values["picture_mode"])
+            target_label = self._picture_mode_display_name(target)
+            slot_busy_deadline = time.monotonic() + 2.5
+            self._mark_adb_busy(2.5)
+            self._local_dimming_memory_suppress_until = max(
+                getattr(self, "_local_dimming_memory_suppress_until", 0.0),
+                time.monotonic() + 3.0,
+            )
+            outcome = {"written": False}
+
+            def _release_slot_busy():
+                if getattr(self, "_adb_busy_until", 0.0) <= slot_busy_deadline + 0.05:
+                    self._adb_busy_until = 0.0
+
+            def operation():
+                with self.adb.transaction():
+                    live_int = None
+                    if hasattr(self.adb, "get"):
+                        try:
+                            live_raw = self.adb.get("picture_mode", check=False)
+                            if live_raw not in (None, "", "null", "N/A"):
+                                live_int = int(str(live_raw).strip())
+                        except Exception:
+                            live_int = None
+                    if live_int == target:
+                        outcome["written"] = False
+                        return
+                    self.adb.put("picture_mode", str(target), check=True)
+                    self.adb.refresh_pq(check=True)
+                    outcome["written"] = True
+
+            def success():
+                _release_slot_busy()
+                self.current_vals["picture_mode"] = target
+                self.current_vals.pop("picture_preset_scenario", None)
+                self._record_stable_primary_picture_mode(target, hdr_state=is_hdr)
+                highlight_mode = getattr(self, "_highlight_mode", None)
+                if callable(highlight_mode):
+                    highlight_mode(target)
+                if outcome["written"]:
+                    self._local_dimming_memory_suppress_until = max(
+                        getattr(self, "_local_dimming_memory_suppress_until", 0.0),
+                        time.monotonic() + 3.0,
+                    )
+                    self.log(f"预设「{preset_name}」{state_name} 场景: 自动切换至 {target_label}")
+                    if getattr(self, "osd", None):
+                        self.osd.show_hud(f"{state_name} 预设", preset_name)
+                    page_loaded = getattr(self, "_page_loaded", None)
+                    if isinstance(page_loaded, set):
+                        page_loaded.discard("picturePage")
+                        page_loaded.discard("gamePage")
+                    refresh_timer = getattr(self, "_hdr_picture_refresh_timer", None)
+                    if refresh_timer is not None:
+                        refresh_timer.stop()
+                        refresh_timer.start(1500)
+                else:
+                    emit_detail_log(
+                        self,
+                        f"预设「{preset_name}」{state_name} 场景: 设备已处于 {target_label}，无需切换",
+                    )
+
+            def failure(*_args):
+                _release_slot_busy()
+
+            self._run_adb_action(f"{state_name} 预设场景切换", operation, success, failure)
+            return
+
+        picture_only_opts = {
+            group_id: (group_id == "picture")
+            for group_id in default_preset_options()
+        }
+        seconds = self._preset_suppress_seconds()
+        slot_busy_deadline = time.monotonic() + seconds
+        self._mark_adb_busy(seconds)
+        self._suppress_display_change_refresh(seconds)
+        self._local_dimming_memory_suppress_until = max(
+            getattr(self, "_local_dimming_memory_suppress_until", 0.0),
+            slot_busy_deadline,
+        )
+        if getattr(self, "osd", None):
+            self.osd.show_hud(f"{state_name} 预设", preset_name)
+        outcome = {}
+
+        def _release_slot_guards():
+            if getattr(self, "_adb_busy_until", 0.0) <= slot_busy_deadline + 0.05:
+                self._adb_busy_until = 0.0
+            now = time.monotonic()
+            self._local_dimming_memory_suppress_until = min(
+                getattr(self, "_local_dimming_memory_suppress_until", 0.0),
+                now + 2.5,
+            )
+            self._display_change_refresh_suppress_until = min(
+                getattr(self, "_display_change_refresh_suppress_until", 0.0),
+                now + 2.5,
+            )
+
+        def operation():
+            with self.adb.transaction():
+                outcome["result"] = apply_preset(
+                    self.adb,
+                    pic_values,
+                    options=picture_only_opts,
+                    is_hdr=is_hdr,
+                )
+
+        def success():
+            _release_slot_guards()
+            result = outcome.get("result")
+            if result is None:
+                return
+            self.log(f"自动切换预设「{preset_name}」（{state_name} 画面）：{result.summary()}")
+            for name, reason in result.skipped:
+                emit_detail_log(self, f"  · 跳过 {name}（{reason}）")
+            for name, error in result.failed:
+                self.log(f"  · 失败 {name}：{error}")
+            failed_keys = set()
+            for name, _error in result.failed:
+                failed_keys.update(_PRESET_LABEL_KEYS.get(name, ()))
+            skipped_keys = set()
+            for name, _reason in result.skipped:
+                skipped_keys.update(_PRESET_LABEL_KEYS.get(name, ()))
+            applied_values = {
+                k: v for k, v in pic_values.items()
+                if k not in failed_keys and k not in skipped_keys
+            }
+            if "picture_mode" in applied_values:
+                routed_mode = resolve_preset_picture_mode(pic_values, is_hdr=is_hdr)
+                if routed_mode is not None:
+                    applied_values["picture_mode"] = routed_mode
+            self.current_vals.update(applied_values)
+            if "picture_mode" in applied_values:
+                self.current_vals.pop("picture_preset_scenario", None)
+                self._record_stable_primary_picture_mode(
+                    applied_values["picture_mode"],
+                    hdr_state=is_hdr,
+                )
+                highlight_mode = getattr(self, "_highlight_mode", None)
+                if callable(highlight_mode):
+                    highlight_mode(applied_values["picture_mode"])
+            page_loaded = getattr(self, "_page_loaded", None)
+            if isinstance(page_loaded, set):
+                page_loaded.discard("picturePage")
+                page_loaded.discard("gamePage")
+            refresh_timer = getattr(self, "_hdr_picture_refresh_timer", None)
+            if refresh_timer is not None:
+                refresh_timer.stop()
+                refresh_timer.start(1500)
+
+        def failure(*_args):
+            _release_slot_guards()
+
+        self._run_adb_action(f"{state_name} 预设切换", operation, success, failure)
+
     def _reconcile_hdr_memory_state(self, source=None):
+        cancel_follow = getattr(self, "_cancel_pending_hdr_mode_follow", None)
+        cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+        update_banner = getattr(self, "_update_preset_banner", None)
         windows_state = getattr(self, "_hdr_windows_state", None)
         if windows_state is None:
             self._hdr_last_state = None
             self._hdr_state_source = None
+            if callable(cancel_follow):
+                cancel_follow()
+            if callable(cancel_slot):
+                cancel_slot()
             self._update_hdr_memory_status_label(source or "信号状态未知")
+            if callable(update_banner):
+                update_banner()
             return
         state = windows_state
 
@@ -2206,22 +3160,87 @@ class DisplayFeaturesMixin:
         # 要不要刷新，很不稳定；这里显式区分基线与真实切换，让行为确定。
         is_baseline = previous is None
         changed = state != previous
+        resolve_pre = getattr(self, "_resolve_pre_switch_primary_mode", None)
+        pre_switch_primary = (
+            resolve_pre(previous)
+            if (changed and not is_baseline and callable(resolve_pre))
+            else None
+        )
         self._hdr_last_state = state
         self._hdr_state_source = "Windows"
+        if not changed or is_baseline:
+            record_primary = getattr(self, "_record_stable_primary_picture_mode", None)
+            if callable(record_primary):
+                record_primary(hdr_state=state)
         self._update_hdr_memory_status_label(source)
         update_tone_visibility = getattr(self, "_update_hdr_tone_mapping_visibility", None)
         if callable(update_tone_visibility):
             update_tone_visibility()
         if changed:
+            if callable(update_banner):
+                update_banner()
             memory_enabled = self._hdr_memory_enabled()
+            mode_follow_scheduled = False
+            preset_slot_scheduled = False
+            if not is_baseline:
+                resolve_slot = getattr(self, "_resolve_hdr_preset_slot_transition", None)
+                schedule_slot = getattr(self, "_schedule_hdr_preset_slot_apply", None)
+                slot_plan = (
+                    resolve_slot(state)
+                    if (callable(resolve_slot) and callable(schedule_slot))
+                    else None
+                )
+                if slot_plan is not None:
+                    preset_id, preset_name, pic_values, mode_only = slot_plan
+                    preset_slot_scheduled = True
+                    if callable(cancel_follow):
+                        cancel_follow()
+                    schedule_slot(
+                        preset_id,
+                        pic_values,
+                        is_hdr=state,
+                        preset_name=preset_name,
+                        mode_only=mode_only,
+                        delay_ms=650,
+                    )
+                else:
+                    if callable(cancel_slot):
+                        cancel_slot()
+                    resolve_follow = getattr(self, "_resolve_hdr_mode_follow_target", None)
+                    schedule_follow = getattr(self, "_schedule_hdr_picture_mode_follow", None)
+                    if callable(resolve_follow) and callable(schedule_follow):
+                        follow_target, follow_reason = resolve_follow(
+                            state, pre_switch_primary=pre_switch_primary
+                        )
+                        if follow_target is not None:
+                            mode_follow_scheduled = True
+                            schedule_follow(follow_target, state, follow_reason, delay_ms=650)
+                        elif callable(cancel_follow):
+                            cancel_follow()
             if memory_enabled:
-                self._schedule_hdr_memory_apply(delay_ms=120)
+                ld_on_device_fn = getattr(self, "_ld_memory_on_device", None)
+                suspended_fn = getattr(self, "memories_suspended_by_preset", None)
+                ld_on_device = bool(ld_on_device_fn()) if callable(ld_on_device_fn) else False
+                suspended = bool(suspended_fn()) if callable(suspended_fn) else False
+                if mode_follow_scheduled and not ld_on_device and not suspended:
+                    # 写 picture_mode 会让固件重载该场景默认精密控光；等模式跟随落地后
+                    # 再统一补发控光记忆，避免先写入被紧接着的模式切换冲掉。
+                    apply_timer = getattr(self, "_hdr_memory_apply_timer", None)
+                    if apply_timer is not None and callable(getattr(apply_timer, "stop", None)):
+                        apply_timer.stop()
+                else:
+                    self._schedule_hdr_memory_apply(delay_ms=120)
             # 首次基线检测不当作“切换”：连接时已加载/预加载画面页，无需重复刷新。
             # 仅在真实切换(SDR↔HDR)、或开启记忆需要回读已应用结果时才刷新。
             if not is_baseline or memory_enabled:
+                refresh_delay = (
+                    900
+                    if (mode_follow_scheduled or preset_slot_scheduled)
+                    else (300 if memory_enabled else 0)
+                )
                 self._schedule_picture_refresh_after_hdr_change(
                     state,
-                    initial_delay_ms=300 if memory_enabled else 0,
+                    initial_delay_ms=refresh_delay,
                     is_switch=not is_baseline,
                 )
 
@@ -2237,9 +3256,13 @@ class DisplayFeaturesMixin:
 
     def _retry_display_or_hdr_refresh_if_busy(self, callback, retries):
         apply_timer = getattr(self, "_hdr_memory_apply_timer", None)
+        follow_timer = getattr(self, "_hdr_mode_follow_timer", None)
+        slot_timer = getattr(self, "_hdr_preset_slot_timer", None)
         loading = getattr(self, "_page_loading", set())
         busy = (
             (apply_timer is not None and apply_timer.isActive())
+            or (follow_timer is not None and follow_timer.isActive())
+            or (slot_timer is not None and slot_timer.isActive())
             or self._adb_channel_busy()
             or ("picturePage" in loading or "gamePage" in loading)
         )
@@ -2354,29 +3377,41 @@ class DisplayFeaturesMixin:
 
     def _apply_hdr_memory_for_current_state(self):
         if self.memories_suspended_by_preset():
+            self._hdr_memory_force_apply = False
             return
         if self._ld_memory_on_device():
             # 显示器端 jar 负责套用，电脑端轮询不得双写。
+            self._hdr_memory_force_apply = False
             return
         if not self._hdr_memory_enabled() or not getattr(self, "adb_connected", False):
+            self._hdr_memory_force_apply = False
             return
         state = getattr(self, "_hdr_last_state", None)
         if state is None:
+            self._hdr_memory_force_apply = False
             return
-        if self._adb_channel_busy():
+        follow_timer = getattr(self, "_hdr_mode_follow_timer", None)
+        if (
+            follow_timer is not None
+            and callable(getattr(follow_timer, "isActive", None))
+            and follow_timer.isActive()
+        ) or self._adb_channel_busy():
             self._schedule_hdr_memory_apply()
             return
         bucket = "hdr" if state else "sdr"
         memory = self._get_local_dimming_memory()
         value = memory.get(bucket)
         if not isinstance(value, int):
+            self._hdr_memory_force_apply = False
             return
+        force_apply = bool(getattr(self, "_hdr_memory_force_apply", False))
         try:
             current = int(self.current_vals.get("picture_local_dimming"))
         except Exception:
             current = None
-        if current == value:
+        if current == value and not force_apply:
             return
+        self._hdr_memory_force_apply = False
         state_name = "HDR" if state else "SDR"
         value_name = LOCAL_DIMMING_NAMES.get(value, str(value))
         if getattr(self, "osd", None):
@@ -2506,7 +3541,11 @@ class DisplayFeaturesMixin:
             mode_int = int(mode)
         except Exception:
             mode_int = mode
-        for m, btn in self.mode_btns.items():
+        if mode is not None:
+            record_primary = getattr(self, "_record_stable_primary_picture_mode", None)
+            if callable(record_primary):
+                record_primary(mode_int)
+        for m, btn in getattr(self, "mode_btns", {}).items():
             group = PICTURE_MODE_GROUPS.get(m, {m})
             self._highlight_btn(btn, mode_int in group or str(m) == str(mode))
         self._update_picture_mode_hint(mode_int)
@@ -2605,6 +3644,12 @@ class DisplayFeaturesMixin:
 
     def _set_mode(self, val, name):
         if not self.check_connection(): return
+        cancel_follow = getattr(self, "_cancel_pending_hdr_mode_follow", None)
+        if callable(cancel_follow):
+            cancel_follow()
+        cancel_slot = getattr(self, "_cancel_pending_hdr_preset_slot", None)
+        if callable(cancel_slot):
+            cancel_slot()
         target_val = resolve_target_picture_mode(val, is_hdr=DisplayFeaturesMixin._scene_is_hdr(self))
         target_label = PICTURE_SCENE_NAMES.get(target_val, name)
         self._mark_adb_busy(3.0)

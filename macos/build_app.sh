@@ -45,6 +45,19 @@ PLATFORM_TOOLS_URL="https://dl.google.com/android/repository/platform-tools-late
 #   SIGN_CERT_NAME="不存在" ./build_app.sh
 SIGN_CERT_NAME="${SIGN_CERT_NAME:-MimonitorToolbox Local Signing}"
 
+# 版本号与构建号：优先读外部环境变量（CI 在打 v* tag 时传入），
+# 本地直接打包时从最近的 git tag / 提交数推导，无 git 环境时兜底为 0.0.0-dev / 1。
+#   APP_VERSION=3.2.1 APP_BUILD=42 ./build_app.sh
+if [ -z "${APP_VERSION:-}" ]; then
+    APP_VERSION="$(git -C "$REPO_ROOT" describe --tags --abbrev=0 2>/dev/null | sed 's/^v//' || true)"
+fi
+APP_VERSION="${APP_VERSION:-0.0.0-dev}"
+
+if [ -z "${APP_BUILD:-}" ]; then
+    APP_BUILD="$(git -C "$REPO_ROOT" rev-list --count HEAD 2>/dev/null || true)"
+fi
+APP_BUILD="${APP_BUILD:-1}"
+
 # ---------- 获取 adb 二进制 ----------
 # stdout 只输出 adb 路径，过程信息走 stderr，方便调用方捕获。
 fetch_adb() {
@@ -171,7 +184,8 @@ else
 fi
 
 echo "==> 4/6 生成 Info.plist..."
-cat > "$CONTENTS/Info.plist" <<'PLIST'
+echo "    版本: ${APP_VERSION} (build ${APP_BUILD})"
+cat > "$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
@@ -187,9 +201,9 @@ cat > "$CONTENTS/Info.plist" <<'PLIST'
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.1.0</string>
+    <string>${APP_VERSION}</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>${APP_BUILD}</string>
     <key>LSMinimumSystemVersion</key>
     <string>13.0</string>
     <!-- 这里**故意不设** LSUIElement。
