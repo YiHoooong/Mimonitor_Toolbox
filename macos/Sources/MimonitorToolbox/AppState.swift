@@ -132,70 +132,21 @@ final class AppState: ObservableObject {
               let map = try? JSONDecoder().decode([String: String].self, from: data) else { return [:] }
         return map
     }
-    func persistDevicePresets() {
-        if let data = try? JSONEncoder().encode(devicePresets) {
-            UserDefaults.standard.set(data, forKey: "device_presets_v1")
-        }
-    }
-    /// 设置某屏当前预设；id 为 nil 表示退出预设（基线）。
-    func setDevicePreset(ip: String, id: String?) {
-        guard !ip.isEmpty else { return }
-        if let id {
-            if devicePresets[ip] != id { devicePresets[ip] = id; persistDevicePresets() }
-        } else if devicePresets[ip] != nil {
-            devicePresets.removeValue(forKey: ip); persistDevicePresets()
-        }
-    }
-    /// 在线屏幕：多屏模式为所有已连会话（并始终含当前活跃屏），单屏模式为当前活跃屏。
-    var onlineScreenIPs: [String] {
-        if multiDeviceModeEnabled {
-            var ips = multiDevicePool.connectedIPs
-            if isConnected, !adb.ip.isEmpty, !ips.contains(adb.ip) { ips.insert(adb.ip, at: 0) }
-            return ips
-        }
-        return isConnected && !adb.ip.isEmpty ? [adb.ip] : []
-    }
-    /// 哪些在线屏正处于该预设（id nil = 无预设/基线）。
-    func devicesUsingPreset(_ id: String?) -> [String] {
-        onlineScreenIPs.filter { ip in
-            if multiDeviceModeEnabled {
-                if ip == adb.ip { return (activeDevicePresetMarked == id) }
-                return devicePresets[ip] == id
-            }
-            return ip == adb.ip && activePresetID == id
-        }
-    }
-    /// 活跃屏的预设标记：优先取引擎状态（若其身份就是当前活跃屏），否则退回映射。
-    var activeDevicePresetMarked: String? {
-        if presetConfiguration.activeDeviceIdentity == adb.ip { return presetConfiguration.activePresetID }
-        return devicePresets[adb.ip]
-    }
-    /// 操作完成后把引擎里当前活跃屏的预设状态同步进映射（仅多屏模式；单屏完全走引擎，不碰映射）。
-    func syncActivePresetMark() {
-        guard multiDeviceModeEnabled, !adb.ip.isEmpty else { return }
-        if presetConfiguration.activeDeviceIdentity == adb.ip {
-            setDevicePreset(ip: adb.ip, id: presetConfiguration.activePresetID)
-        }
-    }
 
-    /// 多屏按设备记录的无预设基线快照：IP → 值。首次向非活跃屏应用预设前捕获，
-    /// 供「无预设」按屏还原（活跃屏仍由引擎的 baseline 负责）。
-    @Published var deviceBaselines: [String: [String: String]] = AppState.loadDeviceBaselines()
-    static func loadDeviceBaselines() -> [String: [String: String]] {
+    /// 多屏按设备记录的双槽「无预设」基线快照：IP → DeviceDualSlotBaseline。
+    /// `DeviceDualSlotBaseline.init(from:)` 自动兼容旧版扁平 `[String: String]` JSON 迁移。
+    @Published var deviceBaselines: [String: DeviceDualSlotBaseline] = AppState.loadDeviceBaselines()
+    static func loadDeviceBaselines() -> [String: DeviceDualSlotBaseline] {
         guard let data = UserDefaults.standard.data(forKey: "device_baselines_v1"),
-              let map = try? JSONDecoder().decode([String: [String: String]].self, from: data) else { return [:] }
+              let map = try? JSONDecoder().decode([String: DeviceDualSlotBaseline].self, from: data) else { return [:] }
         return map
     }
-    func persistDeviceBaselines() {
-        if let data = try? JSONEncoder().encode(deviceBaselines) {
-            UserDefaults.standard.set(data, forKey: "device_baselines_v1")
-        }
-    }
-    func setDeviceBaseline(ip: String, values: [String: String]) {
-        guard !ip.isEmpty, !values.isEmpty else { return }
-        deviceBaselines[ip] = values
-        persistDeviceBaselines()
-    }
+
+    // MARK: - Multi-Device Runtime State
+    var masterSyncedSlotStore = MasterSyncedSlotStore()
+    var pendingMultiHdrWorkByIP: [String: DispatchWorkItem] = [:]
+    var ldDeviceSuspendedPushedByIP: [String: Bool] = [:]
+    var multiDevicePresetStateTouched = false
 
     // MARK: - 多屏「同步调节」子项配置
     /// 可纳入多屏同步调节的画面子项。
@@ -284,12 +235,18 @@ final class AppState: ObservableObject {
     @Published var hdrMemoryEnabled = UserDefaults.standard.bool(forKey: "hdr_sdr_local_dimming_enabled")
     /// 托管到显示器端（jar 按输入信号执行），与 Windows 版同名设置对应。
     @Published var hdrMemoryOnDevice = UserDefaults.standard.bool(forKey: "hdr_local_dimming_memory_on_device")
+    /// HDR 切换时保持当前画面模式（标准/游戏/电影），避免显示器跳回上次使用的 HDR 模式。
+    @Published var hdrPictureModeFollowEnabled: Bool = UserDefaults.standard.bool(forKey: "hdr_picture_mode_follow_enabled") {
+        didSet {
+            UserDefaults.standard.set(hdrPictureModeFollowEnabled, forKey: "hdr_picture_mode_follow_enabled")
+        }
+    }
     @Published var ldJarStatusText = ""
     /// 显示器当前是否处于 4K UI 模式（由 check4KState 检测得到）
     @Published var is4KUI = false
     @Published var freesyncMemoryEnabled = UserDefaults.standard.bool(forKey: "freesync_mode_memory_enabled")
     @Published var hdrMemoryStatusText = ""
-    private var ldDeviceSuspendedPushed: Bool?
+    var ldDeviceSuspendedPushed: Bool?
     private var ldDeviceLastRead: Date?
     private var ldDeviceReading = false
     @Published var freesyncMemoryStatusText = ""
@@ -300,7 +257,7 @@ final class AppState: ObservableObject {
     /// 准星联动写入进行中，挡住重入的 reconcile
     private var crosshairReconcileBusy = false
     /// 上一次对账时的画面模式，用于区分「进入游戏模式」与「一直在游戏模式」
-    private var crosshairLastMode: String?
+    var crosshairLastMode: String?
     /// 本 app 是否已获辅助功能权限（和终端是两回事，各算各的）
     @Published var accessibilityTrusted = HotkeyManager.isTrusted
 
@@ -382,7 +339,13 @@ final class AppState: ObservableObject {
         didSet { UserDefaults.standard.set(showVolumeOSD, forKey: "show_volume_osd") }
     }
 
-    var hdrLastState: Bool?
+    @Published var hdrLastState: Bool?
+    var hdrLastHostState: Bool?
+    var hdrLastKnownPrimaryMode: Int?
+    private var pendingHdrModeFollowWork: DispatchWorkItem?
+    private var pendingHdrModeFollowTarget: (target: Int, isHDR: Bool, reason: String)?
+    var pendingHdrPresetSlotWork: DispatchWorkItem?
+    private var pendingHdrMemoryReapplyWork: DispatchWorkItem?
     private var logFileHandle: FileHandle?
     private var logFileURL: URL?
     private var sourcePollTimer: Timer?
@@ -397,7 +360,7 @@ final class AppState: ObservableObject {
     private var sourcePollArmed = false
     private var monitorChecking = false
     private var monitorTick = 0
-    private var shuttingDown = false
+    var shuttingDown = false
     private var lastMonitorFailState = ""
     /// 切页时刻，用于统计刷新耗时
     private var pageAppearTimes: [String: Date] = [:]
@@ -522,6 +485,8 @@ final class AppState: ObservableObject {
     func cancelAllPendingWorkAndTimers() {
         startupConnectWork?.cancel()
         startupConnectWork = nil
+        cancelPendingHdrModeFollow()
+        cancelPendingHdrPresetSlotApply()
         pendingRefreshWork?.cancel()
         pendingRefreshWork = nil
         daemonWatchDebounceWork?.cancel()
@@ -684,7 +649,19 @@ final class AppState: ObservableObject {
         presetTimer = nil
         try? logFileHandle?.close()
         logFileHandle = nil
-        adb.stopDaemonWatch()
+        for work in pendingMultiHdrWorkByIP.values { work.cancel() }
+        pendingMultiHdrWorkByIP.removeAll()
+        var stoppedClients: [ObjectIdentifier] = []
+        for client in sessionClients.values {
+            let oid = ObjectIdentifier(client)
+            if !stoppedClients.contains(oid) {
+                stoppedClients.append(oid)
+                client.stopDaemonWatch()
+            }
+        }
+        if !stoppedClients.contains(ObjectIdentifier(adb)) {
+            adb.stopDaemonWatch()
+        }
         adb.killServer()
         hotkeyManager.stop()
     }
@@ -748,8 +725,12 @@ final class AppState: ObservableObject {
     }
 
     private func handleDaemonWatchEvent(ip: String, key: String, value: String) {
-        guard !shuttingDown, isConnected, !isPresetBusy else { return }
-        guard !adb.ip.isEmpty, adb.ip == ip else { return }
+        guard !shuttingDown, !isPresetBusy else { return }
+        if multiDeviceModeEnabled, !ip.isEmpty, ip != adb.ip {
+            handleMultiDeviceDaemonEvent(ip: ip, key: key, value: value)
+            return
+        }
+        guard isConnected, !adb.ip.isEmpty, adb.ip == ip else { return }
         let sinceWrite = ProcessInfo.processInfo.systemUptime - adb.lastLocalWriteUptime
         if sinceWrite < 1.6 { return }
         if !key.hasPrefix("jni:")
@@ -894,6 +875,8 @@ final class AppState: ObservableObject {
                     self.activeSource = "未知"
                     self.activeSoundOutput = "未知"
                     self.hdrLastState = nil
+                    self.hdrLastHostState = nil
+                    self.hdrLastKnownPrimaryMode = nil
                     self.stopSourcePolling()
                     self.log("ADB 链路恢复失败: \(probe.state)")
                 } else if self.lastMonitorFailState != probe.state {
@@ -947,10 +930,25 @@ final class AppState: ObservableObject {
         return RegisterMap.primaryPictureMode(for: mode) ?? mode
     }
 
+    /// 当前 HDR 信号状态：单屏单外接屏时优先采用主机侧外接屏 EDR 状态；
+    /// 多屏/多外接屏激活显示器侧判定时严格使用活跃显示器自身 `picture_mode`。
+    func currentHdrSignalState() -> Bool {
+        if isMonitorSideHDRDetectionActive {
+            return monitorSideActiveHdrSignalState()
+        }
+        if let host = HDRDetector.hostSideHDRState() {
+            return host
+        }
+        let modeText = activePictureSceneMode.map(String.init) ?? currentValues["picture_mode"]
+        if let modeText, !modeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return HDRDetector.monitorSideHDR(pictureMode: modeText)
+        }
+        return hdrLastState ?? false
+    }
+
     /// 当前是否处于 HDR / Dolby Vision 场景
     var currentSceneIsHDR: Bool {
-        let modeText = activePictureSceneMode.map(String.init) ?? currentValues["picture_mode"]
-        return HDRDetector.isHDR(pictureMode: modeText)
+        currentHdrSignalState()
     }
 
     var pictureModeHint: String {
@@ -1021,7 +1019,7 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func runBackground(_ work: @escaping () -> Void) {
+    func runBackground(_ work: @escaping () -> Void) {
         deviceQueue.async(execute: work)
     }
 
@@ -1085,6 +1083,8 @@ final class AppState: ObservableObject {
             guardianMigrationPrompt = false
             crosshairLastMode = nil
             hdrLastState = nil
+            hdrLastHostState = nil
+            hdrLastKnownPrimaryMode = nil
             stopSourcePolling()
         }
         let request = connectionIntent.beginConnection()
@@ -1129,6 +1129,8 @@ final class AppState: ObservableObject {
                     self.activeSource = "未知"
                     self.activeSoundOutput = "未知"
                     self.hdrLastState = nil
+                    self.hdrLastHostState = nil
+                    self.hdrLastKnownPrimaryMode = nil
                     // scannedDevices 只存在内存里、不持久化：重启后列表是空的，
                     // 虽然自动连上了保存的 IP，下拉框却还显示占位符。
                     // 这里把当前 IP 补进列表，保证下拉框显示的就是实际连的设备。
@@ -1222,6 +1224,8 @@ final class AppState: ObservableObject {
         guardianMigrationPrompt = false
         crosshairLastMode = nil
         hdrLastState = nil
+        hdrLastHostState = nil
+        hdrLastKnownPrimaryMode = nil
         stopSourcePolling()
         if !ip.isEmpty {
             runConnectionTask { _ = self.adb.disconnect(ip: ip) }
@@ -1438,7 +1442,7 @@ final class AppState: ObservableObject {
     /// 不合并的话，连按快捷键每按一次就排一次全文刷新（21 个 settings + 6 个 JNI 键，
     /// 还要重绘整页），十几次堆起来会把 ADB 通道占满 —— 表现就是"按多了就卡"。
     /// 原版用 `_picture_mode_switch_seq` 做同样的事。
-    private func scheduleCoalescedRefresh(delay: TimeInterval, pages: [String]) {
+    func scheduleCoalescedRefresh(delay: TimeInterval, pages: [String]) {
         pendingRefreshWork?.cancel()
         let work = DispatchWorkItem { [weak self] in
             guard let self else { return }
@@ -1692,6 +1696,9 @@ final class AppState: ObservableObject {
                 if (page == "picture" || page == "game") && !screenOffOnline {
                     self.reconcileCrosshairModeState()
                 }
+                if page == "picture" && !screenOffOnline && self.isMonitorSideHDRDetectionActive {
+                    self.pollHdrState(force: false)
+                }
 
                 if page == "source" {
                     if let s = settingsVals["mitv.tvplayer.hdmi.last.source"],
@@ -1786,11 +1793,13 @@ final class AppState: ObservableObject {
     func setMode(_ value: Int) {
         guard !isPresetBusy, !presetConfiguration.applicationIncomplete else { return }
         guard isConnected else { return log("未连接") }
+        cancelPendingHdrModeFollow()
         let request = connectionIntent.generation
         let target = RegisterMap.resolveTargetPictureMode(value, isHDR: currentSceneIsHDR)
         let name = RegisterMap.sceneNames[target] ?? RegisterMap.modeNames[value] ?? "\(target)"
         currentValues["picture_mode"] = String(target)
         currentValues.removeValue(forKey: "picture_preset_scenario")
+        recordStablePrimaryPictureMode(target)
         log("模式: \(name)")
         reconcileCrosshairModeState()
         runPictureChange(delay: 1.5) {
@@ -1801,10 +1810,14 @@ final class AppState: ObservableObject {
             }
         }
         if syncItemEnabled("picture_mode") {
-            broadcastToOtherConnectedSessions(description: "模式: \(name)",
-                                              invalidatingPages: ["picture", "game"]) { client, session in
-                // 按目标屏自身 SDR/HDR 落槽，不能照搬活跃屏解析出的 target（跨 HDR 会写错槽位）
-                let targetIsHDR = HDRDetector.isHDR(pictureMode: session.currentValues["picture_mode"])
+            broadcastToOtherConnectedSessions(
+                description: "模式: \(name)",
+                invalidatingPages: ["picture", "game"],
+                recordedPictureSlotValues: ["picture_mode": String(target)],
+                slotBucketOnly: false
+            ) { client, session in
+                // 按目标屏自身显示器侧 SDR/HDR 落槽，绝不使用全局主机 EDR
+                let targetIsHDR = self.resolveTargetMonitorSideHDR(session: session, client: client)
                 let resolved = RegisterMap.resolveTargetPictureMode(value, isHDR: targetIsHDR)
                 client.settingsPut("picture_mode", String(resolved))
             }
@@ -1888,8 +1901,13 @@ final class AppState: ObservableObject {
             }
         }
         if syncItem.map({ syncItemEnabled($0) }) ?? true {
-            broadcastToOtherConnectedSessions(description: "\(title): \(value)",
-                                              invalidatingPages: ["picture"]) { client, _ in
+            let slotValues = Dictionary(uniqueKeysWithValues: settingsKeys.map { ($0, String(value)) })
+            broadcastToOtherConnectedSessions(
+                description: "\(title): \(value)",
+                invalidatingPages: ["picture"],
+                recordedPictureSlotValues: slotValues,
+                slotBucketOnly: true
+            ) { client, _ in
                 try? client.batchWrites {
                     if let jniKey {
                         client.jniSet(key: jniKey, value: String(value))
@@ -1916,8 +1934,12 @@ final class AppState: ObservableObject {
             }
         }
         if syncItemEnabled("color_temperature") {
-            broadcastToOtherConnectedSessions(description: "色温: \(names[sv] ?? "\(sv)")",
-                                              invalidatingPages: ["picture"]) { client, _ in
+            broadcastToOtherConnectedSessions(
+                description: "色温: \(names[sv] ?? "\(sv)")",
+                invalidatingPages: ["picture"],
+                recordedPictureSlotValues: ["picture_color_temperature": String(sv)],
+                slotBucketOnly: true
+            ) { client, _ in
                 try? client.batchWrites {
                     client.jniSet(key: "g_video__clr_temp", value: String(jv))
                     client.settingsPut("picture_color_temperature", String(jv))
@@ -1958,8 +1980,17 @@ final class AppState: ObservableObject {
         }
         if syncItemEnabled("color_gain") {
             let customMtk = String(RegisterMap.colorTempToMtk[3] ?? 0)
-            broadcastToOtherConnectedSessions(description: "\(title): \(value)",
-                                              invalidatingPages: ["picture"]) { client, _ in
+            broadcastToOtherConnectedSessions(
+                description: "\(title): \(value)",
+                invalidatingPages: ["picture"],
+                recordedPictureSlotValues: [
+                    "picture_color_temperature": "3",
+                    "picture_red_gain": String(red),
+                    "picture_green_gain": String(green),
+                    "picture_blue_gain": String(blue),
+                ],
+                slotBucketOnly: true
+            ) { client, _ in
                 try? client.batchWrites {
                     client.jniSet(key: "g_video__clr_temp", value: customMtk)
                     client.settingsPut("picture_color_temperature", customMtk)
@@ -1997,8 +2028,9 @@ final class AppState: ObservableObject {
                 m[bucket] = value
                 saveLocalDimmingMemory(m)
                 if hdrMemoryOnDevice {
-                    // 双向同步：电脑端这次手动改的档位立刻推给 jar。
+                    // 双向同步：电脑端这次手动改的档位立刻推给 jar（多屏同步开启时一并同步到同步目标屏）。
                     pushLdStateToDevice(bucketValues: [bucket: value])
+                    broadcastLdMemorySettingIfSynced(bucketValues: [bucket: value])
                 }
             }
         }
@@ -2011,8 +2043,12 @@ final class AppState: ObservableObject {
             }
         }
         if syncItemEnabled("local_dimming") {
-            broadcastToOtherConnectedSessions(description: "精密控光: \(value)",
-                                              invalidatingPages: ["picture"]) { client, _ in
+            broadcastToOtherConnectedSessions(
+                description: "精密控光: \(value)",
+                invalidatingPages: ["picture"],
+                recordedPictureSlotValues: ["picture_local_dimming": String(value)],
+                slotBucketOnly: true
+            ) { client, _ in
                 try? client.batchWrites {
                     client.jniSet(key: "g_video__vid_local_dimming", value: String(value))
                     client.settingsPut("picture_local_dimming", String(value))
@@ -3156,20 +3192,23 @@ final class AppState: ObservableObject {
     // MARK: - HDR / SDR 分区控光记忆
 
     /// 设备端状态文件（与 Windows 版共用同一份约定，jar daemon 读写）。
-    private let ldStateFilePath = "/sdcard/Download/Mimonitor_Toolbox/ld_memory.properties"
+    let ldStateFilePath = "/sdcard/Download/Mimonitor_Toolbox/ld_memory.properties"
 
     func toggleHdrMemory(_ enabled: Bool) {
-        guard let enabled = presetControlPolicy.memoryPreferenceChange(requested: enabled) else { return }
+        guard !memoriesSuspendedByPreset else { return }
         hdrMemoryEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "hdr_sdr_local_dimming_enabled")
         hdrLastState = nil
         log("HDR/SDR 分区控光记忆: \(enabled ? "开启" : "关闭")")
         if enabled && hdrMemoryOnDevice {
             // 托管中开启总开关：把当前两套值同步给设备并拉起 daemon。
-            pushLdStateToDevice(bucketValues: localDimmingMemory(), ensureDaemon: true)
+            let buckets = localDimmingMemory()
+            pushLdStateToDevice(bucketValues: buckets, ensureDaemon: true)
+            broadcastLdMemorySettingIfSynced(enabled: true, bucketValues: buckets, ensureDaemon: true)
         }
         if !enabled && hdrMemoryOnDevice {
             pushLdStateToDevice(enabled: false)
+            broadcastLdMemorySettingIfSynced(enabled: false)
         }
         updateHdrMemoryStatus()
         if enabled { pollHdrState(force: true) }
@@ -3179,6 +3218,7 @@ final class AppState: ObservableObject {
         hdrMemoryOnDevice = onDevice
         UserDefaults.standard.set(onDevice, forKey: "hdr_local_dimming_memory_on_device")
         ldDeviceSuspendedPushed = nil
+        ldDeviceSuspendedPushedByIP.removeAll()
         if !hdrMemoryEnabled {
             log(onDevice ? "设备端精密控光记忆: 已记住选择，开启分区控光记忆后生效" : "设备端精密控光记忆: 已切回电脑端")
             updateHdrMemoryStatus()
@@ -3186,16 +3226,19 @@ final class AppState: ObservableObject {
         }
         if onDevice {
             log("HDR/SDR 分区控光记忆: 改由显示器端运行（软件关闭后仍生效）")
-            pushLdStateToDevice(bucketValues: localDimmingMemory(), ensureDaemon: true)
+            let buckets = localDimmingMemory()
+            pushLdStateToDevice(bucketValues: buckets, ensureDaemon: true)
+            broadcastLdMemorySettingIfSynced(enabled: true, bucketValues: buckets, ensureDaemon: true)
         } else {
             log("HDR/SDR 分区控光记忆: 改由电脑端运行")
             // 先关掉设备端执行权，避免 jar 与本机轮询双写。
             pushLdStateToDevice(enabled: false)
+            broadcastLdMemorySettingIfSynced(enabled: false)
         }
         updateHdrMemoryStatus()
     }
 
-    private func parseLdStateFile(_ text: String) -> [String: String] {
+    func parseLdStateFile(_ text: String) -> [String: String] {
         var result: [String: String] = [:]
         for line in text.split(whereSeparator: \.isNewline) {
             guard let eq = line.firstIndex(of: "=") else { continue }
@@ -3208,13 +3251,15 @@ final class AppState: ObservableObject {
 
     /// 把开关/暂停标志（与可选的两桶值）写到设备状态文件。
     /// 不传 bucketValues 时原样保留设备文件里已有的两桶值。
-    private func pushLdStateToDevice(enabled: Bool? = nil, suspended: Bool? = nil,
-                                     bucketValues: [String: Int]? = nil, ensureDaemon: Bool = false) {
+    func pushLdStateToDevice(enabled: Bool? = nil, suspended: Bool? = nil,
+                             bucketValues: [String: Int]? = nil, ensureDaemon: Bool = false) {
         let enabledValue = enabled ?? hdrMemoryEnabled
         let suspendedValue = suspended ?? memoriesSuspendedByPreset
+        let targetIP = adb.ip
+        let client = adb
         runBackground {
-            if ensureDaemon { _ = try? self.adb.ensureDaemon() }
-            let existing = self.parseLdStateFile(self.adb.shell("cat \(self.ldStateFilePath)"))
+            if ensureDaemon { _ = try? client.ensureDaemon() }
+            let existing = self.parseLdStateFile(client.shell("cat \(self.ldStateFilePath)"))
             var merged: [String: String] = [
                 "enabled": enabledValue ? "1" : "0",
                 "suspended": suspendedValue ? "1" : "0",
@@ -3225,11 +3270,16 @@ final class AppState: ObservableObject {
             }
             let content = merged.keys.sorted().map { "\($0)=\(merged[$0] ?? "")" }.joined(separator: "\n") + "\n"
             let tmp = self.ldStateFilePath + ".tmp"
-            _ = self.adb.shell("mkdir -p /sdcard/Download/Mimonitor_Toolbox && printf '%s' '\(content)' > \(tmp) && mv \(tmp) \(self.ldStateFilePath)")
-            self.adb.settingsPut("mimonitor_ld_memory_enabled", enabledValue ? "1" : "0")
-            self.adb.settingsPut("mimonitor_ld_memory_suspended", suspendedValue ? "1" : "0")
+            _ = client.shell("mkdir -p /sdcard/Download/Mimonitor_Toolbox && printf '%s' '\(content)' > \(tmp) && mv \(tmp) \(self.ldStateFilePath)")
+            client.settingsPut("mimonitor_ld_memory_enabled", enabledValue ? "1" : "0")
+            client.settingsPut("mimonitor_ld_memory_suspended", suspendedValue ? "1" : "0")
             DispatchQueue.main.async {
-                self.ldDeviceSuspendedPushed = suspendedValue
+                if !targetIP.isEmpty {
+                    self.ldDeviceSuspendedPushedByIP[targetIP] = suspendedValue
+                }
+                if targetIP == self.adb.ip {
+                    self.ldDeviceSuspendedPushed = suspendedValue
+                }
                 self.log("设备端精密控光记忆: \(enabledValue ? "开启" : "关闭")")
                 self.updateHdrMemoryStatus()
             }
@@ -3262,8 +3312,12 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func syncLdDeviceSuspended() {
+    func syncLdDeviceSuspended() {
         guard hdrMemoryOnDevice, hdrMemoryEnabled, isConnected else { return }
+        if multiDeviceModeEnabled, !adb.ip.isEmpty {
+            syncMultiDeviceLdState(forIP: adb.ip)
+            return
+        }
         let desired = memoriesSuspendedByPreset
         guard ldDeviceSuspendedPushed != desired else { return }
         ldDeviceSuspendedPushed = desired
@@ -3271,28 +3325,207 @@ final class AppState: ObservableObject {
     }
 
     /// 最近一次判定 HDR 用的是哪条信号，用于界面说明
-    private(set) var hdrStateSource = ""
+    var hdrStateSource = ""
+
+    func toggleHdrPictureModeFollow(_ enabled: Bool) {
+        guard !memoriesSuspendedByPreset else { return }
+        hdrPictureModeFollowEnabled = enabled
+        if !enabled {
+            cancelPendingHdrModeFollow()
+        }
+        log("HDR 切换时保持当前画面模式: \(enabled ? "开启" : "关闭")")
+    }
+
+    func recordStablePrimaryPictureMode(_ explicitMode: Int? = nil, hdrState: Bool? = nil) {
+        guard let mode = explicitMode ?? activePictureSceneMode, mode != 0 else { return }
+        if let hdrState, RegisterMap.isHDRPictureMode(String(mode)) != hdrState {
+            return
+        }
+        if let primary = RegisterMap.primaryPictureMode(for: mode) {
+            hdrLastKnownPrimaryMode = primary
+        }
+    }
+
+    private func resolvePreSwitchPrimaryMode(previousHdrState: Bool?) -> Int? {
+        if let mode = activePictureSceneMode, mode != 0 {
+            if previousHdrState == nil || RegisterMap.isHDRPictureMode(String(mode)) == previousHdrState,
+               let primary = RegisterMap.primaryPictureMode(for: mode) {
+                return primary
+            }
+        }
+        return hdrLastKnownPrimaryMode
+    }
+
+    func cancelPendingHdrModeFollow() {
+        pendingHdrModeFollowWork?.cancel()
+        pendingHdrModeFollowWork = nil
+        pendingHdrModeFollowTarget = nil
+        pendingHdrMemoryReapplyWork?.cancel()
+        pendingHdrMemoryReapplyWork = nil
+    }
+
+    func cancelPendingHdrPresetSlotApply() {
+        pendingHdrPresetSlotWork?.cancel()
+        pendingHdrPresetSlotWork = nil
+    }
+
+    func scheduleHdrPictureModeFollow(target: Int, isHDR: Bool, reason: String, delay: TimeInterval = 0.65) {
+        cancelPendingHdrModeFollow()
+        pendingHdrModeFollowTarget = (target: target, isHDR: isHDR, reason: reason)
+        let request = connectionIntent.generation
+        let work = DispatchWorkItem { [weak self] in
+            self?.applyHdrPictureModeFollow(request: request)
+        }
+        pendingHdrModeFollowWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    private func applyHdrPictureModeFollow(request: Int) {
+        pendingHdrModeFollowWork = nil
+        guard let pending = pendingHdrModeFollowTarget else { return }
+        guard !shuttingDown, isConnected, connectionIntent.isCurrent(request),
+              hdrPictureModeFollowEnabled, !memoriesSuspendedByPreset,
+              !RegisterMap.isScreenOffOnline(currentValues) else {
+            pendingHdrModeFollowTarget = nil
+            return
+        }
+        if let currentHdr = hdrLastState, currentHdr != pending.isHDR {
+            pendingHdrModeFollowTarget = nil
+            return
+        }
+        if isPresetOperationInFlight || hasPendingDeviceControls {
+            scheduleHdrPictureModeFollow(target: pending.target, isHDR: pending.isHDR,
+                                         reason: pending.reason, delay: 0.4)
+            return
+        }
+
+        pendingHdrModeFollowTarget = nil
+        let target = pending.target
+        let isHDR = pending.isHDR
+        let reason = pending.reason
+        let stateName = isHDR ? "HDR" : "SDR"
+        let targetLabel = RegisterMap.sceneNames[target] ?? "\(target)"
+
+        runBackground {
+            var written = false
+            self.adb.transaction {
+                let raw = self.adb.settingsGet("picture_mode")
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                if Int(raw) == target {
+                    written = false
+                    return
+                }
+                self.adb.settingsPut("picture_mode", String(target))
+                self.adb.refreshPq()
+                written = true
+            }
+            DispatchQueue.main.async {
+                guard !self.shuttingDown, self.isConnected, self.connectionIntent.isCurrent(request) else { return }
+                self.currentValues["picture_mode"] = String(target)
+                self.currentValues.removeValue(forKey: "picture_preset_scenario")
+                self.recordStablePrimaryPictureMode(target, hdrState: isHDR)
+                self.reconcileCrosshairModeState()
+
+                let shouldReapplyLd = self.hdrMemoryEnabled && !self.hdrMemoryOnDevice && !self.memoriesSuspendedByPreset
+                if written {
+                    self.log("\(reason)（\(stateName)）: 自动切换至 \(targetLabel)")
+                    HUDWindow.shared.show(title: "\(stateName) 画面模式", value: targetLabel)
+                    if shouldReapplyLd {
+                        self.pendingHdrMemoryReapplyWork?.cancel()
+                        let ldWork = DispatchWorkItem { [weak self] in
+                            self?.pendingHdrMemoryReapplyWork = nil
+                            self?.applyHdrMemory(state: isHDR)
+                        }
+                        self.pendingHdrMemoryReapplyWork = ldWork
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5, execute: ldWork)
+                    }
+                    self.loadedPages.remove("picture")
+                    self.loadedPages.remove("game")
+                    self.scheduleCoalescedRefresh(delay: 1.5, pages: ["picture", "game"])
+                } else if shouldReapplyLd {
+                    self.pendingHdrMemoryReapplyWork?.cancel()
+                    let ldWork = DispatchWorkItem { [weak self] in
+                        self?.pendingHdrMemoryReapplyWork = nil
+                        self?.applyHdrMemory(state: isHDR)
+                    }
+                    self.pendingHdrMemoryReapplyWork = ldWork
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.15, execute: ldWork)
+                }
+            }
+        }
+    }
 
     func pollHdrState(force: Bool = false) {
         if RegisterMap.isScreenOffOnline(currentValues) {
             return
         }
-        let host = HDRDetector.hostSideHDR()
         let modeText = activePictureSceneMode.map(String.init) ?? currentValues["picture_mode"]
-        let monitor = HDRDetector.monitorSideHDR(pictureMode: modeText)
-        let state = host || monitor
-        hdrStateSource = host && monitor ? "主机+显示器"
-            : (host ? "主机 EDR" : (monitor ? "显示器模式" : ""))
+        let trimmedMode = modeText?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let state: Bool
+        if isMonitorSideHDRDetectionActive {
+            // 多屏 / 多外接屏：严格按活跃显示器自身 picture_mode 判定 HDR，绝不使用全局主机 EDR
+            hdrLastHostState = nil
+            if !trimmedMode.isEmpty {
+                state = HDRDetector.monitorSideHDR(pictureMode: trimmedMode)
+                hdrStateSource = "显示器模式"
+            } else if let cached = hdrLastState {
+                state = cached
+                hdrStateSource = "显示器模式"
+            } else {
+                hdrStateSource = ""
+                updateHdrMemoryStatus()
+                if isConnected && force {
+                    probeActiveMonitorPictureModeForHDR()
+                }
+                return
+            }
+        } else {
+            let host = HDRDetector.hostSideHDRState()
+            let monitor = HDRDetector.monitorSideHDR(pictureMode: modeText)
+            if let host {
+                state = host
+                hdrStateSource = host ? (monitor ? "主机+显示器" : "主机 EDR") : "主机 EDR"
+            } else {
+                state = monitor
+                hdrStateSource = monitor ? "显示器模式" : ""
+            }
+            hdrLastHostState = host
+        }
         let prev = hdrLastState
-        hdrLastState = state
+        let isBaseline = (prev == nil)
+        let changed = (!isBaseline && prev != state)
+        let preSwitchPrimary = changed ? resolvePreSwitchPrimaryMode(previousHdrState: prev) : nil
+        if hdrLastState != state {
+            hdrLastState = state
+        }
+        if !changed {
+            recordStablePrimaryPictureMode(hdrState: state)
+        }
         updateHdrMemoryStatus()
 
-        let changed = (prev != nil && prev != state)
+        var modeFollowScheduled = false
+        var presetSlotScheduled = false
 
-        // HDR 切换后必须重读画面页：显示器侧的判据用的是缓存的 picture_mode，
-        // 不重读的话它会一直停在上一次的值（实测关了 HDR 后仍显示「HDR（显示器模式）」）。
-        // 同时 HDR 切换会连带换掉一整套画面参数，本来也该重新回读。
-        if changed || force {
+        if changed {
+            if activePresetID != nil && !presetConfiguration.applicationIncomplete {
+                cancelPendingHdrModeFollow()
+                scheduleActivePresetSlotForHdrChange(isHDR: state, delay: 0.65)
+                presetSlotScheduled = true
+            } else {
+                cancelPendingHdrPresetSlotApply()
+                if hdrPictureModeFollowEnabled && !memoriesSuspendedByPreset,
+                   let primary = preSwitchPrimary ?? hdrLastKnownPrimaryMode {
+                    let target = RegisterMap.resolveTargetPictureMode(primary, isHDR: state)
+                    scheduleHdrPictureModeFollow(target: target, isHDR: state, reason: "HDR/SDR 模式组跟随")
+                    modeFollowScheduled = true
+                } else {
+                    cancelPendingHdrModeFollow()
+                }
+            }
+        }
+
+        // HDR 切换后必须重读画面页：HDR 切换会连带换掉一整套画面参数，需要重新回读。
+        if (changed || force) && !presetSlotScheduled && !modeFollowScheduled {
             schedulePictureRefreshAfterHdrChange()
         }
 
@@ -3305,7 +3538,7 @@ final class AppState: ObservableObject {
         }
 
         guard hdrMemoryEnabled, !memoriesSuspendedByPreset else { return }
-        if force || changed {
+        if (force || changed) && !modeFollowScheduled {
             applyHdrMemory(state: state)
         }
     }
@@ -3318,7 +3551,7 @@ final class AppState: ObservableObject {
         scheduleCoalescedRefresh(delay: delay, pages: ["picture"])
     }
 
-    private func applyHdrMemory(state: Bool) {
+    func applyHdrMemory(state: Bool) {
         guard isConnected, !memoriesSuspendedByPreset, !hdrMemoryOnDevice else { return }
         let bucket = state ? "hdr" : "sdr"
         guard let value = localDimmingMemory()[bucket] else { return }
@@ -3340,13 +3573,13 @@ final class AppState: ObservableObject {
         }
     }
 
-    private func localDimmingMemory() -> [String: Int] {
+    func localDimmingMemory() -> [String: Int] {
         guard let data = UserDefaults.standard.data(forKey: "local_dimming_memory"),
               let m = try? JSONDecoder().decode([String: Int].self, from: data) else { return [:] }
         return m
     }
 
-    private func saveLocalDimmingMemory(_ m: [String: Int]) {
+    func saveLocalDimmingMemory(_ m: [String: Int]) {
         if let data = try? JSONEncoder().encode(m) {
             UserDefaults.standard.set(data, forKey: "local_dimming_memory")
         }
@@ -3391,7 +3624,7 @@ final class AppState: ObservableObject {
     // MARK: - FreeSync Pro 模式记忆
 
     func toggleFreesyncMemory(_ enabled: Bool) {
-        guard let enabled = presetControlPolicy.memoryPreferenceChange(requested: enabled) else { return }
+        guard !memoriesSuspendedByPreset else { return }
         freesyncMemoryEnabled = enabled
         UserDefaults.standard.set(enabled, forKey: "freesync_mode_memory_enabled")
         log("FreeSync Pro 模式记忆: \(enabled ? "开启" : "关闭")")

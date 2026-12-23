@@ -221,4 +221,63 @@ final class PicturePresetPlanTests: XCTestCase {
             .jni("g_fusion_picture__hdmi_edid_version", "5", 3),
         ])
     }
+
+    func testComposePresetValuesSymmetricDualSlotAndModeOnlyFallback() {
+        let sdrValues = [
+            "freesync": "1",
+            "picture_mode": "10",
+            "picture_backlight": "45",
+        ]
+        let hdrValues = [
+            "picture_mode": "16",
+            "picture_backlight": "95",
+        ]
+
+        // Both slots populated
+        let composedHdr = PicturePresetPlan.composePresetValues(values: sdrValues, hdrValues: hdrValues, isHDR: true)
+        XCTAssertEqual(composedHdr["freesync"], "1")
+        XCTAssertEqual(composedHdr["picture_mode"], "16")
+        XCTAssertEqual(composedHdr["picture_backlight"], "95")
+
+        let composedSdr = PicturePresetPlan.composePresetValues(values: sdrValues, hdrValues: hdrValues, isHDR: false)
+        XCTAssertEqual(composedSdr["freesync"], "1")
+        XCTAssertEqual(composedSdr["picture_mode"], "10")
+        XCTAssertEqual(composedSdr["picture_backlight"], "45")
+
+        // SDR-only preset applied in HDR -> mode-only fallback (10 -> 16) + shared keys
+        let sdrOnlyToHdr = PicturePresetPlan.composePresetValues(values: sdrValues, hdrValues: [:], isHDR: true)
+        XCTAssertEqual(sdrOnlyToHdr, ["freesync": "1", "picture_mode": "16"])
+
+        // HDR-only preset applied in SDR -> mode-only fallback (16 -> 10) + shared keys
+        let hdrOnlyToSdr = PicturePresetPlan.composePresetValues(values: ["freesync": "1"], hdrValues: hdrValues, isHDR: false)
+        XCTAssertEqual(hdrOnlyToSdr, ["freesync": "1", "picture_mode": "10"])
+
+        // Legacy HDR preset stored in `values`
+        let legacyHdr = ["freesync": "0", "picture_mode": "18", "picture_backlight": "88"]
+        let legacyToHdr = PicturePresetPlan.composePresetValues(values: legacyHdr, hdrValues: [:], isHDR: true)
+        XCTAssertEqual(legacyToHdr["picture_mode"], "18")
+        XCTAssertEqual(legacyToHdr["picture_backlight"], "88")
+        let legacyToSdr = PicturePresetPlan.composePresetValues(values: legacyHdr, hdrValues: [:], isHDR: false)
+        XCTAssertEqual(legacyToSdr, ["freesync": "0", "picture_mode": "14"])
+
+        // Picture-only composition omits shared keys
+        let picOnly = PicturePresetPlan.composePictureOnlyValues(values: sdrValues, hdrValues: hdrValues, isHDR: true)
+        XCTAssertNil(picOnly["freesync"])
+        XCTAssertEqual(picOnly["picture_mode"], "16")
+        XCTAssertEqual(picOnly["picture_backlight"], "95")
+    }
+
+    func testApplyModeOnlyFallbackSkipsOtherPictureItemsAndRoutesMode() {
+        var commands: [PresetCommand] = []
+        let report = PicturePresetPlan.apply(["picture_mode": "14", "freesync": "0"], source: "29", isHDR: true) {
+            commands.append($0)
+        }
+        XCTAssertTrue(report.ok)
+        XCTAssertTrue(report.applied.contains("FreeSync"))
+        XCTAssertTrue(report.applied.contains("画面模式"))
+        XCTAssertEqual(report.applied.count, 2)
+        XCTAssertTrue(commands.contains(.setting("picture_mode", "18")))
+        XCTAssertTrue(report.skipped.contains { $0.hasPrefix("背光：") })
+        XCTAssertFalse(commands.contains { if case .jni("g_disp__disp_back_light", _, _) = $0 { return true }; return false })
+    }
 }

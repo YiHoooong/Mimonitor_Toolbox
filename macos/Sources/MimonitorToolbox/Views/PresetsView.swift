@@ -6,10 +6,6 @@ struct PresetsView: View {
     @State private var editor: PresetNameRequest?
     @State private var deleting: PicturePreset?
     @State private var showDelete = false
-    @State private var pendingApply: PendingApply?
-
-    private enum ApplyKind: Equatable { case preset(String); case baseline }
-    private struct PendingApply: Identifiable { let id = UUID(); let kind: ApplyKind; let title: String }
 
     var body: some View {
         ScrollView {
@@ -19,6 +15,23 @@ struct PresetsView: View {
                     .foregroundColor(.secondary)
                 Text("菜单栏已加入 \(state.presetConfiguration.menuBarPresets.count)/4 个预设（含无预设）。")
                     .font(.callout).foregroundColor(.secondary)
+                if state.multiDeviceModeEnabled {
+                    if state.multiDeviceSyncEnabled {
+                        Label("多屏同步已开启：应用或修改预设将同步到当前主控屏及已勾选的同步屏幕（各自按 HDR/SDR 状态匹配对应配置）。",
+                              systemImage: "rectangle.on.rectangle")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        let currentLabel = state.deviceDisplayLabel(forIP: state.adb.ip)
+                        let targetText = currentLabel.isEmpty ? "当前选中的显示器" : "当前选中的显示器（\(currentLabel)）"
+                        Label("多屏模式（未开同步）：预设操作仅作用于\(targetText)。",
+                              systemImage: "display")
+                            .font(.callout)
+                            .foregroundColor(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
+                }
                 if !state.isConnected {
                     Label("未连接显示器，可以管理名称；创建、应用和编辑需要先连接。", systemImage: "wifi.slash")
                         .foregroundColor(.secondary)
@@ -27,21 +40,15 @@ struct PresetsView: View {
                            currentOn: currentOn(nil), applicationIncomplete: false,
                            showInMenuBar: menuBarBinding(PicturePreset.baselineID),
                            canEnableMenuBar: state.presetConfiguration.canEnableMenuBarPreset(id: PicturePreset.baselineID)) {
-                    Button { state.restoreBaseline(edit: true) } label: {
+                    Button { state.restoreBaselineFromUI(edit: true) } label: {
                         Text("编辑画面").frame(width: 64)
                     }
                     .disabled(!state.isConnected || (!baselineIsCurrent && !state.canRestoreBaseline))
-                    Button {
-                        if state.multiDeviceModeEnabled {
-                            pendingApply = PendingApply(kind: .baseline, title: "无预设")
-                        } else { state.restoreBaseline() }
-                    } label: {
+                    Button { state.restoreBaselineFromUI() } label: {
                         Text("应用").frame(width: 48)
                     }
                     .buttonStyle(.borderedProminent)
-                    .disabled(state.multiDeviceModeEnabled
-                              ? state.onlineScreenIPs.isEmpty
-                              : (!state.canRestoreBaseline || baselineIsCurrent))
+                    .disabled(!state.isConnected || !state.canRestoreBaseline || (baselineIsCurrent && !hasSyncedTargetNotUsing(nil)))
                 }
                 ForEach(state.presetConfiguration.presets) { preset in
                     PresetCard(title: preset.name, summary: summary(preset),
@@ -62,21 +69,15 @@ struct PresetsView: View {
                         .background(Theme.control, in: RoundedRectangle(cornerRadius: 6))
                         .help("管理预设")
                         .accessibilityLabel("管理预设 \(preset.name)")
-                        Button { state.applyPreset(id: preset.id, edit: true) } label: {
+                        Button { state.applyPresetFromUI(id: preset.id, edit: true) } label: {
                             Text("编辑画面").frame(width: 64)
                         }
                         .disabled(!state.isConnected)
-                        Button {
-                            if state.multiDeviceModeEnabled {
-                                pendingApply = PendingApply(kind: .preset(preset.id), title: preset.name)
-                            } else { state.applyPreset(id: preset.id) }
-                        } label: {
+                        Button { state.applyPresetFromUI(id: preset.id) } label: {
                             Text("应用").frame(width: 48)
                         }
                         .buttonStyle(.borderedProminent)
-                        .disabled(state.multiDeviceModeEnabled
-                                  ? state.onlineScreenIPs.isEmpty
-                                  : (!state.isConnected || (state.activePresetID == preset.id && !state.presetConfiguration.applicationIncomplete)))
+                        .disabled(!state.isConnected || (isPresetCurrent(preset.id) && !hasSyncedTargetNotUsing(preset.id)))
                     }
                 }
                 Button {
@@ -102,30 +103,32 @@ struct PresetsView: View {
         } message: { preset in
             Text("删除「\(preset.name)」及引用它的自动任务。正在使用时会先切回无预设；若它是任务结束后的返回目标，届时改回无预设。")
         }
-        .confirmationDialog(pendingApply.map { "「\($0.title)」应用到哪些屏幕？" } ?? "",
-                            isPresented: Binding(
-                                get: { pendingApply != nil },
-                                set: { if !$0 { pendingApply = nil } }),
-                            titleVisibility: .visible) {
-            Button("全部应用（\(state.onlineScreenIPs.count) 台）") { applyPending(state.onlineScreenIPs) }
-            ForEach(state.onlineScreenIPs, id: \.self) { ip in
-                Button("仅 \(state.deviceDisplayLabel(forIP: ip))") { applyPending([ip]) }
-            }
-            Button("取消", role: .cancel) { pendingApply = nil }
-        }
-    }
-
-    private func applyPending(_ ips: [String]) {
-        guard let pending = pendingApply else { return }
-        pendingApply = nil
-        switch pending.kind {
-        case .preset(let id): state.applyPresetToDevices(id: id, ips: ips)
-        case .baseline: state.restoreBaselineToDevices(ips: ips)
-        }
     }
 
     private var baselineIsCurrent: Bool {
         state.isConnected && state.activePresetID == nil && !state.presetConfiguration.applicationIncomplete
+    }
+
+    private func isPresetCurrent(_ id: String) -> Bool {
+        state.activePresetID == id && !state.presetConfiguration.applicationIncomplete
+    }
+
+    private var syncActionTargetIPs: [String] {
+        MultiDeviceSlotPolicy.presetActionTargetIPs(
+            multiDeviceModeEnabled: state.multiDeviceModeEnabled,
+            multiDeviceSyncEnabled: state.multiDeviceSyncEnabled,
+            activeIP: state.adb.ip,
+            connectedIPs: state.connectedSessionIPs,
+            syncTargetIPs: state.syncTargetIPs
+        )
+    }
+
+    private func hasSyncedTargetNotUsing(_ presetID: String?) -> Bool {
+        guard state.multiDeviceModeEnabled, state.multiDeviceSyncEnabled else { return false }
+        let using = Set(state.devicesUsingPreset(presetID))
+        return syncActionTargetIPs.contains { ip in
+            ip != state.adb.ip && !using.contains(ip)
+        }
     }
 
     private func menuBarBinding(_ id: String) -> Binding<Bool> {
@@ -140,12 +143,22 @@ struct PresetsView: View {
     }
 
     private func summary(_ preset: PicturePreset) -> String {
-        let mode = Int(preset.values["picture_mode"] ?? "") ?? -1
-        let modeName = RegisterMap.sceneNames[mode] ?? "模式 \(mode)"
+        let preferredPicture: [String: String]
+        if state.hdrLastState == true, !preset.hdrValues.isEmpty {
+            preferredPicture = preset.hdrValues
+        } else if preset.values["picture_mode"] != nil {
+            preferredPicture = preset.values
+        } else if !preset.hdrValues.isEmpty {
+            preferredPicture = preset.hdrValues
+        } else {
+            preferredPicture = preset.values
+        }
+        let mode = Int(preferredPicture["picture_mode"] ?? "") ?? -1
+        let modeName = RegisterMap.sceneNames[mode] ?? (mode >= 0 ? "模式 \(mode)" : "未设模式")
         var parts = [
             modeName,
-            "背光 \(preset.values["picture_backlight"] ?? "—")",
-            "对比度 \(preset.values["picture_contrast"] ?? "—")",
+            "背光 \(preferredPicture["picture_backlight"] ?? "—")",
+            "对比度 \(preferredPicture["picture_contrast"] ?? "—")",
             "FreeSync \(preset.values["freesync"] == "1" ? "开" : "关")",
         ]
         if let rawSound = preset.values[RegisterMap.soundOutputKey],
@@ -153,6 +166,8 @@ struct PresetsView: View {
            let soundName = RegisterMap.soundOutputNames[soundId] {
             parts.append("声音 \(soundName)")
         }
+        let itemCount = Set(preset.values.keys).union(preset.hdrValues.keys).count
+        parts.append("共 \(itemCount) 项")
         return parts.joined(separator: " · ")
     }
 }

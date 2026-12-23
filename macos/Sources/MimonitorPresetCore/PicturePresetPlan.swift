@@ -36,6 +36,123 @@ public enum PicturePresetPlan {
     ]
     public static let knownHdmiEdidVersions: Set<Int> = [1, 3, 5, 6]
 
+    public static let pictureModeGroups: [Int: Set<Int>] = [
+        14: [14, 69, 70, 71, 72, 73, 18, 30, 31, 32, 33, 34],
+        10: [10, 64, 65, 66, 67, 68, 16, 25, 26, 27, 28, 29, 13],
+        9: [9, 17],
+    ]
+    public static let sdrPrimaryPictureModes: [Int: Int] = [14: 14, 10: 10, 9: 9]
+    public static let hdrPrimaryPictureModes: [Int: Int] = [14: 18, 10: 16, 9: 17]
+
+    public static let pictureSettingKeys: Set<String> = Set(settingsKeys).union([
+        MemcSupport.gameSettingKey,
+        MemcSupport.gamePrefSettingKey,
+        MemcSupport.saveMemcSettingKey,
+    ])
+
+    public static func isPictureSettingKey(_ key: String) -> Bool {
+        pictureSettingKeys.contains(key)
+    }
+
+    public static func splitPresetValues(_ values: [String: String]) -> (picture: [String: String], shared: [String: String]) {
+        var picture: [String: String] = [:]
+        var shared: [String: String] = [:]
+        for (key, value) in values {
+            if isPictureSettingKey(key) {
+                picture[key] = value
+            } else {
+                shared[key] = value
+            }
+        }
+        return (picture, shared)
+    }
+
+    public static func filterHdrPictureValues(_ values: [String: String]) -> [String: String] {
+        values.filter { isPictureSettingKey($0.key) }
+    }
+
+    public static func primaryPictureMode(for mode: Int) -> Int? {
+        for primary in [14, 10, 9] {
+            if pictureModeGroups[primary]?.contains(mode) == true { return primary }
+        }
+        return nil
+    }
+
+    public static func resolveTargetPictureMode(_ primary: Int, isHDR: Bool) -> Int {
+        let table = isHDR ? hdrPrimaryPictureModes : sdrPrimaryPictureModes
+        return table[primary] ?? primary
+    }
+
+    public static func resolvePresetPictureMode(values: [String: String], isHDR: Bool) -> Int? {
+        guard let raw = values["picture_mode"],
+              let mode = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            return nil
+        }
+        if isHDR {
+            if hdrModes.contains(mode) { return mode }
+            if let primary = primaryPictureMode(for: mode) {
+                return resolveTargetPictureMode(primary, isHDR: true)
+            }
+            return mode
+        }
+        if !hdrModes.contains(mode) { return mode }
+        if let primary = primaryPictureMode(for: mode) {
+            return resolveTargetPictureMode(primary, isHDR: false)
+        }
+        return mode
+    }
+
+    public static func composePresetValues(
+        values: [String: String],
+        hdrValues: [String: String],
+        isHDR: Bool
+    ) -> [String: String] {
+        let (sdrPic, shared) = splitPresetValues(values)
+        let hdrPic = filterHdrPictureValues(hdrValues)
+        let legacyHdrInValues: Bool = {
+            guard !sdrPic.isEmpty, hdrPic.isEmpty,
+                  let rawMode = sdrPic["picture_mode"],
+                  let mode = Int(rawMode.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+                return false
+            }
+            return hdrModes.contains(mode)
+        }()
+
+        if isHDR {
+            if !hdrPic.isEmpty {
+                return shared.merging(hdrPic) { _, pic in pic }
+            }
+            if legacyHdrInValues {
+                return shared.merging(sdrPic) { _, pic in pic }
+            }
+            if !sdrPic.isEmpty, let routed = resolvePresetPictureMode(values: sdrPic, isHDR: true) {
+                var result = shared
+                result["picture_mode"] = String(routed)
+                return result
+            }
+            return shared
+        }
+
+        if !sdrPic.isEmpty && !legacyHdrInValues {
+            return shared.merging(sdrPic) { _, pic in pic }
+        }
+        let fallbackPic = hdrPic.isEmpty ? sdrPic : hdrPic
+        if !fallbackPic.isEmpty, let routed = resolvePresetPictureMode(values: fallbackPic, isHDR: false) {
+            var result = shared
+            result["picture_mode"] = String(routed)
+            return result
+        }
+        return shared
+    }
+
+    public static func composePictureOnlyValues(
+        values: [String: String],
+        hdrValues: [String: String],
+        isHDR: Bool
+    ) -> [String: String] {
+        filterHdrPictureValues(composePresetValues(values: values, hdrValues: hdrValues, isHDR: isHDR))
+    }
+
     public static func freesyncKey(source: String) -> String {
         ["29", "30"].contains(source.trimmingCharacters(in: .whitespacesAndNewlines))
             ? "g_video__dp_adaptive_sync" : "g_video__freesync_switch"
@@ -126,10 +243,20 @@ public enum PicturePresetPlan {
 
     public static func apply(_ values: [String: String], source: String,
                              hdmi320: Bool? = nil,
+                             isHDR: Bool? = nil,
                              execute: (PresetCommand) throws -> Void) -> PresetApplyReport {
+        var effectiveValues = values
+        if let isHDR, effectiveValues["picture_mode"] != nil,
+           let routed = resolvePresetPictureMode(values: effectiveValues, isHDR: isHDR) {
+            effectiveValues["picture_mode"] = String(routed)
+        }
+        let pictureKeysPresent = Set(effectiveValues.keys.filter { isPictureSettingKey($0) })
+        let modeOnlyPicture = pictureKeysPresent == ["picture_mode"]
+        let noPictureKeys = pictureKeysPresent.isEmpty
+
         var report = PresetApplyReport()
         func number(_ key: String, range: ClosedRange<Int>? = nil) throws -> Int {
-            guard let raw = values[key], let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
+            guard let raw = effectiveValues[key], let value = Int(raw.trimmingCharacters(in: .whitespacesAndNewlines)) else {
                 throw PresetError("\(key) 没有有效值")
             }
             if let range, !range.contains(value) { throw PresetError("\(key) 的值 \(value) 超出范围") }
@@ -155,7 +282,7 @@ public enum PicturePresetPlan {
             }
         }
         // FreeSync locks the monitor in game mode. It MUST precede picture_mode.
-        if values["freesync"] == nil {
+        if effectiveValues["freesync"] == nil {
             report.skipped.append("FreeSync：预设未记录此项，保持现状")
         } else {
             item("FreeSync") {
@@ -175,60 +302,79 @@ public enum PicturePresetPlan {
                 return commands
             }
         }
-        // Mode changes reset parameter defaults, so every parameter follows this command.
-        item("画面模式") { [.setting("picture_mode", try text("picture_mode", range: 0...100))] }
-        item("自动调整亮度") {
-            let value = try text("tv_picture_light_sensor", range: 0...1)
-            return [.jni("g_video__light_sensor_switch", value, 1), .setting("tv_picture_light_sensor", value)]
-        }
-        item("背光") {
-            let value = try text("picture_backlight", range: 1...100)
-            return [.jni("g_disp__disp_back_light", value, 3), .refresh,
-                    .setting("picture_backlight", value), .setting("xiaomi_picture_backlight", value)]
-        }
-        for (label, key) in [("黑色级别", "picture_brightness"), ("对比度", "picture_contrast"),
-                             ("饱和度", "picture_saturation"), ("色调", "picture_hue"), ("锐度", "picture_sharpness")] {
-            item(label) { [.setting(key, try text(key, range: 0...100))] }
-        }
-        item("色温") {
-            let value = try number("picture_color_temperature")
-            guard let mtk = colorTempToMtk[value] else { throw PresetError("未知色温枚举") }
-            return [.jni("g_video__clr_temp", String(mtk), 3), .setting("picture_color_temperature", String(mtk)), .refresh]
-        }
-        if (try? number("picture_color_temperature")) == 3 {
-            item("色增益") {
-                let r = try text("picture_red_gain", range: 524...1524)
-                let g = try text("picture_green_gain", range: 524...1524)
-                let b = try text("picture_blue_gain", range: 524...1524)
-                return [.jni("g_video__clr_temp", "0", 3), .setting("picture_color_temperature", "0"),
-                        .colorGains(r, g, b), .setting("picture_red_gain", r),
-                        .setting("picture_green_gain", g), .setting("picture_blue_gain", b), .refresh]
+        let pictureParameterLabels = [
+            "自动调整亮度", "背光", "黑色级别", "对比度", "饱和度", "色调", "锐度",
+            "色温", "色增益", "精密控光", "HDR 色调映射", "动态清晰度", "运动补偿",
+            "灰阶响应时间", "色域",
+        ]
+        if noPictureKeys {
+            report.skipped.append("画面模式：当前预设未包含画面参数")
+            for label in pictureParameterLabels {
+                report.skipped.append("\(label)：当前预设未包含画面参数")
             }
-        } else { report.skipped.append("色增益：仅自定义色温生效") }
-        jniSetting("精密控光", "g_video__vid_local_dimming", "picture_local_dimming",
-                   alias: "tv_picture_video_local_dimming", range: 0...3)
-        if let mode = try? number("picture_mode"), hdrModes.contains(mode) {
-            item("HDR 色调映射") {
-                let ui = try number("settings_display_hdr_color_tone")
-                guard let mtk = hdrToneMappingToMtk[ui] else { throw PresetError("未知 HDR 色调映射枚举") }
-                return [.hdrToneMapping(String(mtk)), .setting("picture_hdr_tone_mapping", String(mtk)),
-                        .setting("settings_display_hdr_color_tone", String(ui)), .refresh]
-            }
-        } else { report.skipped.append("HDR 色调映射：当前预设不是 HDR 模式") }
-        jniSetting("动态清晰度", "g_video__vid_insert_black", "picture_dynamic_definition", range: 0...3)
-        if values[MemcSupport.primarySettingKey] == nil {
-            report.skipped.append("运动补偿：预设未记录此项，保持现状")
         } else {
-            item("运动补偿") {
-                let value = try number(MemcSupport.primarySettingKey, range: 0...4)
-                let mode = try? number("picture_mode")
-                return MemcSupport.writeCommands(value: value, pictureMode: mode)
+            // Mode changes reset parameter defaults, so every parameter follows this command.
+            item("画面模式") { [.setting("picture_mode", try text("picture_mode", range: 0...100))] }
+            if modeOnlyPicture {
+                let reason = "当前信号态尚未保存其它画面参数，仅切换画面模式"
+                for label in pictureParameterLabels {
+                    report.skipped.append("\(label)：\(reason)")
+                }
+            } else {
+                item("自动调整亮度") {
+                    let value = try text("tv_picture_light_sensor", range: 0...1)
+                    return [.jni("g_video__light_sensor_switch", value, 1), .setting("tv_picture_light_sensor", value)]
+                }
+                item("背光") {
+                    let value = try text("picture_backlight", range: 1...100)
+                    return [.jni("g_disp__disp_back_light", value, 3), .refresh,
+                            .setting("picture_backlight", value), .setting("xiaomi_picture_backlight", value)]
+                }
+                for (label, key) in [("黑色级别", "picture_brightness"), ("对比度", "picture_contrast"),
+                                     ("饱和度", "picture_saturation"), ("色调", "picture_hue"), ("锐度", "picture_sharpness")] {
+                    item(label) { [.setting(key, try text(key, range: 0...100))] }
+                }
+                item("色温") {
+                    let value = try number("picture_color_temperature")
+                    guard let mtk = colorTempToMtk[value] else { throw PresetError("未知色温枚举") }
+                    return [.jni("g_video__clr_temp", String(mtk), 3), .setting("picture_color_temperature", String(mtk)), .refresh]
+                }
+                if (try? number("picture_color_temperature")) == 3 {
+                    item("色增益") {
+                        let r = try text("picture_red_gain", range: 524...1524)
+                        let g = try text("picture_green_gain", range: 524...1524)
+                        let b = try text("picture_blue_gain", range: 524...1524)
+                        return [.jni("g_video__clr_temp", "0", 3), .setting("picture_color_temperature", "0"),
+                                .colorGains(r, g, b), .setting("picture_red_gain", r),
+                                .setting("picture_green_gain", g), .setting("picture_blue_gain", b), .refresh]
+                    }
+                } else { report.skipped.append("色增益：仅自定义色温生效") }
+                jniSetting("精密控光", "g_video__vid_local_dimming", "picture_local_dimming",
+                           alias: "tv_picture_video_local_dimming", range: 0...3)
+                if let mode = try? number("picture_mode"), hdrModes.contains(mode) {
+                    item("HDR 色调映射") {
+                        let ui = try number("settings_display_hdr_color_tone")
+                        guard let mtk = hdrToneMappingToMtk[ui] else { throw PresetError("未知 HDR 色调映射枚举") }
+                        return [.hdrToneMapping(String(mtk)), .setting("picture_hdr_tone_mapping", String(mtk)),
+                                .setting("settings_display_hdr_color_tone", String(ui)), .refresh]
+                    }
+                } else { report.skipped.append("HDR 色调映射：当前预设不是 HDR 模式") }
+                jniSetting("动态清晰度", "g_video__vid_insert_black", "picture_dynamic_definition", range: 0...3)
+                if effectiveValues[MemcSupport.primarySettingKey] == nil {
+                    report.skipped.append("运动补偿：预设未记录此项，保持现状")
+                } else {
+                    item("运动补偿") {
+                        let value = try number(MemcSupport.primarySettingKey, range: 0...4)
+                        let mode = try? number("picture_mode")
+                        return MemcSupport.writeCommands(value: value, pictureMode: mode)
+                    }
+                }
+                jniSetting("灰阶响应时间", "g_video__vid_od_response_time", "picture_response_time", range: 1...3)
+                jniSetting("色域", "g_video__vid_gamut_mapping_mode", "tv_picture_advanced_video_color_space",
+                           alias: "tv_picture_video_color_space", range: 0...7)
             }
         }
-        jniSetting("灰阶响应时间", "g_video__vid_od_response_time", "picture_response_time", range: 1...3)
-        jniSetting("色域", "g_video__vid_gamut_mapping_mode", "tv_picture_advanced_video_color_space",
-                   alias: "tv_picture_video_color_space", range: 0...7)
-        if values[soundOutputKey] != nil {
+        if effectiveValues[soundOutputKey] != nil {
             item("声音输出") {
                 let rawValue = try number(soundOutputKey)
                 guard let normalized = normalizeSoundOutput(rawValue) else {

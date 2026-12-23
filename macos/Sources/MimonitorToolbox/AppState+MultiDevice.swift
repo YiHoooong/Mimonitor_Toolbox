@@ -1,5 +1,6 @@
 import Foundation
 import SwiftUI
+import MimonitorPresetCore
 
 extension AppState {
     /// 多显示器模式下的所有已连接 IP（保持稳定排序，切换当前控制目标时不跳动位置）。
@@ -41,21 +42,28 @@ extension AppState {
         UserDefaults.standard.set(enabled, forKey: "multi_device_mode_enabled")
 
         if enabled {
-            // 把当前已连接的单屏同步进多会话池
+            // 把当前已连接的单屏同步进多会话池与多屏预设/基线字典
+            seedActiveMultiDeviceStateWhenEnabling()
             if !adb.ip.isEmpty {
                 saveActiveSessionSnapshot()
                 sessionClients[adb.ip] = adb
                 multiDevicePool.setActive(ip: adb.ip)
             }
             log("已开启多显示器同时连接模式（实验性）")
+            if isConnected { pollHdrState(force: true) }
         } else {
-            // 关闭时清理所有非当前活跃设备的连接，退回单屏模式
+            // 关闭时清理所有非当前活跃设备的连接与多屏运行态，退回单屏模式
+            for work in pendingMultiHdrWorkByIP.values { work.cancel() }
+            pendingMultiHdrWorkByIP.removeAll()
+            masterSyncedSlotStore.clear()
+            ldDeviceSuspendedPushedByIP.removeAll()
             if !adb.ip.isEmpty {
                 multiDevicePool.setActive(ip: adb.ip)
             }
             let toDisconnect = multiDevicePool.pruneNonActiveForSingleDeviceMode()
             for ip in toDisconnect {
                 if let client = sessionClients.removeValue(forKey: ip) {
+                    client.stopDaemonWatch()
                     DispatchQueue.global(qos: .utility).async {
                         _ = client.disconnect(ip: ip)
                     }
@@ -66,6 +74,7 @@ extension AppState {
             } else {
                 log("已关闭多显示器模式，恢复标准单屏模式")
             }
+            if isConnected { pollHdrState(force: true) }
         }
     }
 
@@ -87,7 +96,12 @@ extension AppState {
             activeSource: activeSource,
             activeSoundOutput: activeSoundOutput,
             is4KUI: is4KUI,
-            guardianStatus: guardianStatus
+            guardianStatus: guardianStatus,
+            hdrLastState: hdrLastState,
+            hdrLastKnownPrimaryMode: hdrLastKnownPrimaryMode,
+            hdrStateSource: hdrStateSource,
+            crosshairLastMode: crosshairLastMode,
+            ldDeviceSuspendedPushed: ldDeviceSuspendedPushed
         )
         multiDevicePool.upsert(snapshot)
         sessionClients[currentIP] = adb
@@ -176,9 +190,12 @@ extension AppState {
                     self.log("[多屏] 已连接: \(detail)" + (self.connectionMode == .daemon
                         ? (daemonReady ? "（Daemon 就绪）" : "（标准 ADB 回退）") : ""))
 
-                    // 若当前还没有活跃已连接设备，或显式要求切换，则激活这台
+                    // 若当前还没有活跃已连接设备，或显式要求切换，则激活这台；
+                    // 否则在后台立刻探测一次初始 HDR/画面状态并推送该屏独立的 ld_memory.properties。
                     if switchTo || !self.isConnected || self.adb.ip == ip {
                         self.activateMultiDeviceSession(ip: ip)
+                    } else {
+                        self.probeInitialSessionState(ip: ip, client: client)
                     }
                 }
             } else {
@@ -206,14 +223,14 @@ extension AppState {
             return
         }
 
-        // 1. 保存当前活跃设备快照
+        // 1. 切离旧活跃设备前：先刷盘未落盘的预设改动，再保存完整会话快照
         if !adb.ip.isEmpty && adb.ip != ip {
+            flushPendingPresetSaveBeforeSwitch()
             saveActiveSessionSnapshot()
         }
 
-        // 2. 取消正在进行的防抖/临时状态
-        pendingPresetSave?.cancel()
-        pendingPresetSave = nil
+        // 2. 取消前台防抖/临时状态与目标屏原后台 HDR 防抖
+        pendingMultiHdrWorkByIP.removeValue(forKey: ip)?.cancel()
         cancelAllPendingWorkAndTimers()
         resetMediaControlState(invalidatePages: false)
         stopSourcePolling()
@@ -237,21 +254,30 @@ extension AppState {
         self.activeSoundOutput = targetSession.activeSoundOutput
         self.is4KUI = targetSession.is4KUI
         self.guardianStatus = targetSession.guardianStatus
+        self.hdrLastState = targetSession.hdrLastState
+        self.hdrLastKnownPrimaryMode = targetSession.hdrLastKnownPrimaryMode
+        self.hdrStateSource = targetSession.hdrStateSource
+        self.crosshairLastMode = targetSession.crosshairLastMode
+        self.ldDeviceSuspendedPushed = targetSession.ldDeviceSuspendedPushed ?? ldDeviceSuspendedPushedByIP[ip]
         self.selectedDevice = ip
         self.ipInput = ip
         self.mediaVolumePreview = nil
         self.mediaVolumeHardware = nil
         self.mediaVolumeMuted = nil
-        self.hdrLastState = nil
 
         log("[多屏] 已切换控制目标至 \(deviceDisplayLabel(forIP: ip))")
 
-        // 4. 按需刷新：从未拉取过、或被同步调节失效的页面都要重读
+        self.updateHdrMemoryStatus()
+        self.updateFreesyncMemoryStatus()
+        self.updateAutomaticTaskStatus()
+
+        // 4. 无论缓存是否命中都强制对齐 HDR 状态与设备端控光暂停标志；未加载/失效的页面按需重读
         if targetSession.isConnected {
+            self.syncLdDeviceSuspended()
+            self.pollHdrState(force: true)
             let stale = ["picture", "game", "source"].filter { !targetSession.loadedPages.contains($0) }
             if !stale.isEmpty {
                 for page in stale { self.refreshPage(page) }
-                self.pollHdrState(force: true)
                 self.check4KState()
                 self.checkGuardian()
                 self.refreshMediaVolumeState()
@@ -265,13 +291,19 @@ extension AppState {
         guard !ip.isEmpty else { return }
 
         let wasActive = (adb.ip == ip)
-        if wasActive { resetMediaControlState(invalidatePages: false) }
+        if wasActive {
+            flushPendingPresetSaveBeforeSwitch()
+            resetMediaControlState(invalidatePages: false)
+        }
+        pendingMultiHdrWorkByIP.removeValue(forKey: ip)?.cancel()
+        ldDeviceSuspendedPushedByIP.removeValue(forKey: ip)
         let client = sessionClients.removeValue(forKey: ip) ?? (wasActive ? adb : nil)
         let nextIP = multiDevicePool.remove(ip: ip)
         // 断开的屏不再是同步目标，避免残留导致"离线仍勾选"
         if syncTargetIPs.remove(ip) != nil { persistSyncTargets() }
 
         if let client {
+            client.stopDaemonWatch()
             client.resetDaemonState(removeForward: false)
             DispatchQueue.global(qos: .utility).async {
                 _ = client.disconnect(ip: ip)
@@ -318,19 +350,30 @@ extension AppState {
         }
     }
 
-    /// 同步调节：当开启「同步调节全部已连显示器」时，将写入并发下发到其余已连会话。
-    /// `work` 收到目标 client 与其会话快照（值类型，主线程读取后传入，后台安全），
-    /// 供调用方按目标自身状态解析写入值（如画面模式需按各屏 SDR/HDR 分别落槽）。
-    /// `invalidatingPages` 写入后从目标会话缓存剔除这些页，切换过去时按需重读，
-    /// 避免同步改了硬件但 UI 仍显示旧值。
+    /// 同步调节：当开启「同步调节全部已连显示器」时，将写入并发下发到其余已勾选的在线同步屏。
+    /// - `recordedPictureSlotValues`: 无预设状态下记入 `masterSyncedSlotStore` 的主控屏当前槽位改动；
+    /// - `slotBucketOnly`: 为 true 时仅向与主控屏同处于 SDR 或同处于 HDR 的目标屏立即写入，避免跨槽位污染；
+    ///   为 false 时（如 `setMode`）由 `work` 自行按各目标屏 SDR/HDR 映射后直接下发。
     func broadcastToOtherConnectedSessions(
         description: String,
         invalidatingPages: [String] = [],
+        recordedPictureSlotValues: [String: String] = [:],
+        slotBucketOnly: Bool = false,
         work: @escaping (AdbClient, DeviceSession) -> Void
     ) {
         guard multiDeviceModeEnabled, multiDeviceSyncEnabled else { return }
         let activeIP = adb.ip
-        // 只向「同步目标」多选中的屏下发（未勾选的不接收同步）。
+        let masterIsHDR = currentHdrSignalState()
+        let masterPresetID = activePresetID
+
+        // 无预设时把主控屏本次改动记入对应 SDR/HDR 同步槽，供异态目标屏后续切换 HDR/SDR 时自动补齐。
+        if masterPresetID == nil, !recordedPictureSlotValues.isEmpty {
+            for (key, value) in recordedPictureSlotValues {
+                masterSyncedSlotStore.recordSingle(key: key, value: value, isHDR: masterIsHDR)
+            }
+        }
+
+        // 只向「同步目标」多选中的在线屏下发（未勾选的不接收同步）。
         let targets: [(String, AdbClient, DeviceSession)] = multiDevicePool.connectedIPs.compactMap { ip in
             guard ip != activeIP, syncTargetIPs.contains(ip), let client = sessionClients[ip],
                   let session = multiDevicePool.sessions[ip] else { return nil }
@@ -339,16 +382,40 @@ extension AppState {
         guard !targets.isEmpty else { return }
 
         for (ip, client, session) in targets {
-            DispatchQueue.global(qos: .userInitiated).async {
+            let targetPresetID = multiDeviceActivePresetID(forIP: ip)
+            if MultiDeviceSlotPolicy.shouldClearTargetPresetOnSyncBroadcast(
+                masterActivePresetID: masterPresetID,
+                targetActivePresetID: targetPresetID
+            ) {
+                setDevicePreset(ip: ip, id: nil)
+                syncMultiDeviceLdState(forIP: ip)
+            }
+
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                guard let self else { return }
+                if slotBucketOnly {
+                    let targetIsHDR = self.resolveTargetMonitorSideHDR(session: session, client: client)
+                    guard MultiDeviceSlotPolicy.shouldBroadcastSlotEditImmediately(
+                        masterIsHDR: masterIsHDR,
+                        targetIsHDR: targetIsHDR
+                    ) else {
+                        return
+                    }
+                }
                 work(client, session)
+                DispatchQueue.main.async {
+                    guard var updated = self.multiDevicePool.sessions[ip], updated.isConnected else { return }
+                    if !invalidatingPages.isEmpty {
+                        updated.loadedPages.subtract(invalidatingPages)
+                    }
+                    if slotBucketOnly, !recordedPictureSlotValues.isEmpty {
+                        for (k, v) in recordedPictureSlotValues {
+                            updated.currentValues[k] = v
+                        }
+                    }
+                    self.multiDevicePool.upsert(updated)
+                }
             }
-            if !invalidatingPages.isEmpty {
-                var updated = session
-                updated.loadedPages.subtract(invalidatingPages)
-                multiDevicePool.upsert(updated)
-            }
-            // 主同步下目标屏跟随活跃屏写入 → 退出它自己的预设（同步 A 状态）。
-            setDevicePreset(ip: ip, id: nil)
         }
         _ = description
     }

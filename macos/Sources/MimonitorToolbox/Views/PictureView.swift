@@ -14,9 +14,9 @@ struct PictureView: View {
                         .font(.callout).foregroundColor(.orange)
                 }
                 if state.activePresetID != nil {
-                    SectionCard(title: "当前预设：\(state.activePresetName)") {
+                    SectionCard(title: state.activePresetBannerText) {
                         HStack {
-                            Text("调整会自动保存到此预设；HDR/FreeSync 记忆已暂停。")
+                            Text("HDR/FreeSync 记忆与模式跟随已暂停。")
                                 .font(.callout).foregroundColor(.secondary)
                             Spacer()
                             Button("管理预设") { state.requestedPage = .presets }
@@ -54,6 +54,29 @@ struct PictureView: View {
                                 set: { state.setLightSensor($0) }
                             ))
                             .toggleStyle(.switch)
+                        }
+
+                        Divider()
+
+                        HStack(alignment: .center, spacing: 12) {
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(state.memoriesSuspendedByPreset
+                                     ? "HDR 切换时保持当前画面模式（当前已使用预设，不允许启用记忆）"
+                                     : "HDR 切换时保持当前画面模式")
+                                    .font(.body)
+                                Text("开关 HDR 时自动保持对应的画面模式（标准、游戏、电影），避免显示器跳回上次使用的 HDR 模式。")
+                                    .font(.caption)
+                                    .foregroundColor(.secondary)
+                                    .fixedSize(horizontal: false, vertical: true)
+                            }
+                            Spacer(minLength: 0)
+                            Toggle("", isOn: Binding(
+                                get: { state.hdrPictureModeFollowEnabled },
+                                set: { state.toggleHdrPictureModeFollow($0) }
+                            ))
+                            .labelsHidden()
+                            .toggleStyle(.switch)
+                            .disabled(state.memoriesSuspendedByPreset)
                         }
                     }
                 }

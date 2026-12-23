@@ -5,8 +5,19 @@ public struct PicturePreset: Codable, Equatable, Identifiable {
     public var id: String
     public var name: String
     public var values: [String: String]
-    public init(id: String = UUID().uuidString, name: String, values: [String: String]) {
-        self.id = id; self.name = name; self.values = values
+    public var hdrValues: [String: String]
+    public init(id: String = UUID().uuidString, name: String, values: [String: String], hdrValues: [String: String] = [:]) {
+        self.id = id; self.name = name; self.values = values; self.hdrValues = hdrValues
+    }
+    private enum CodingKeys: String, CodingKey {
+        case id, name, values, hdrValues
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        values = try c.decodeIfPresent([String: String].self, forKey: .values) ?? [:]
+        hdrValues = try c.decodeIfPresent([String: String].self, forKey: .hdrValues) ?? [:]
     }
 }
 
@@ -92,6 +103,24 @@ public enum PresetSchedule {
 public struct PresetBaseline: Codable, Equatable {
     public var deviceIdentity: String
     public var values: [String: String]
+    public var hdrValues: [String: String]
+    public init(deviceIdentity: String, values: [String: String], hdrValues: [String: String] = [:]) {
+        self.deviceIdentity = deviceIdentity
+        self.values = values
+        self.hdrValues = hdrValues
+    }
+    public var isEmpty: Bool {
+        values.isEmpty && hdrValues.isEmpty
+    }
+    private enum CodingKeys: String, CodingKey {
+        case deviceIdentity, values, hdrValues
+    }
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        deviceIdentity = try c.decode(String.self, forKey: .deviceIdentity)
+        values = try c.decodeIfPresent([String: String].self, forKey: .values) ?? [:]
+        hdrValues = try c.decodeIfPresent([String: String].self, forKey: .hdrValues) ?? [:]
+    }
 }
 
 /// Scheduling remembers identity only; returning uses the preset's latest values.

@@ -211,7 +211,9 @@ final class AdbPresetDevice: PresetDevice {
             do {
                 let actual = try capture()
                 for (label, keys) in Self.verificationKeys where finalReport.applied.contains(label) {
-                    let mismatches = keys.filter { key in
+                    let presentKeys = keys.filter { values[$0] != nil }
+                    guard !presentKeys.isEmpty else { continue }
+                    let mismatches = presentKeys.filter { key in
                         guard let expected = values[key] else { return false }
                         if key == "picture_mode", let e = Int(expected), let a = Int(actual[key] ?? ""),
                            RegisterMap.pictureModeGroups[e]?.contains(a) == true { return false }

@@ -83,7 +83,15 @@ jobs:
 
       - name: 单元测试
         working-directory: macos
-        run: swift test
+        run: GENERATE_UI_SNAPSHOTS=1 swift test
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-ui-snapshots
+          path: macos/.ui-snapshots/*.png
+          include-hidden-files: true
+          if-no-files-found: ignore
+          retention-days: 7
 
       # 把发布用的自签名证书从 Secrets 导进来。
       #

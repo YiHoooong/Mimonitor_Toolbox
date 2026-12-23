@@ -281,4 +281,81 @@ final class PresetEngineTests: XCTestCase {
         try engine.reconcile(minute: 600, device: monitor, now: day.addingTimeInterval(86400))
         XCTAssertNil(engine.configuration.activePresetID)
     }
+
+    func testLegacyPresetAndBaselineJsonDecodeWithoutHdrValues() throws {
+        let presetJson = #"{"id":"p1","name":"旧预设","values":{"picture_mode":"14","picture_backlight":"45"}}"#
+        let decodedPreset = try JSONDecoder().decode(PicturePreset.self, from: Data(presetJson.utf8))
+        XCTAssertEqual(decodedPreset.id, "p1")
+        XCTAssertEqual(decodedPreset.name, "旧预设")
+        XCTAssertEqual(decodedPreset.values["picture_backlight"], "45")
+        XCTAssertTrue(decodedPreset.hdrValues.isEmpty)
+
+        let baselineJson = #"{"deviceIdentity":"192.168.1.20","values":{"picture_mode":"14"}}"#
+        let decodedBaseline = try JSONDecoder().decode(PresetBaseline.self, from: Data(baselineJson.utf8))
+        XCTAssertEqual(decodedBaseline.deviceIdentity, "192.168.1.20")
+        XCTAssertEqual(decodedBaseline.values["picture_mode"], "14")
+        XCTAssertTrue(decodedBaseline.hdrValues.isEmpty)
+        XCTAssertFalse(decodedBaseline.isEmpty)
+
+        let emptyBaseline = PresetBaseline(deviceIdentity: "192.168.1.20", values: [:], hdrValues: [:])
+        XCTAssertTrue(emptyBaseline.isEmpty)
+    }
+
+    func testDualSlotCreateSynchronizeApplyRestoreAndDelete() throws {
+        let engine = PresetEngine(store: store())
+        let monitor = Monitor()
+        monitor.values = [
+            "picture_mode": "18",
+            "picture_backlight": "90",
+            "freesync": "1",
+        ]
+        // Create preset in HDR mode: picture keys go to hdrValues, shared keys go to values
+        let preset = try engine.create(name: "影院", device: monitor, isHDR: true)
+        XCTAssertEqual(preset.values, ["freesync": "1"])
+        XCTAssertEqual(preset.hdrValues["picture_mode"], "18")
+        XCTAssertEqual(preset.hdrValues["picture_backlight"], "90")
+        XCTAssertEqual(engine.configuration.baseline?.hdrValues["picture_backlight"], "90")
+        XCTAssertEqual(engine.configuration.baseline?.values["freesync"], "1")
+
+        // Synchronize in SDR mode populates SDR slot while keeping HDR slot intact
+        monitor.values = [
+            "picture_mode": "14",
+            "picture_backlight": "35",
+            "freesync": "0",
+        ]
+        try engine.synchronize(id: preset.id, device: monitor, isHDR: false)
+        let synced = try XCTUnwrap(engine.configuration.presets.first { $0.id == preset.id })
+        XCTAssertEqual(synced.values["picture_mode"], "14")
+        XCTAssertEqual(synced.values["picture_backlight"], "35")
+        XCTAssertEqual(synced.values["freesync"], "0")
+        XCTAssertEqual(synced.hdrValues["picture_mode"], "18")
+        XCTAssertEqual(synced.hdrValues["picture_backlight"], "90")
+
+        // Active picture slot values exclude shared keys (freesync)
+        let hdrSlot = try XCTUnwrap(engine.activePictureSlotValues(forDeviceIdentity: monitor.identity, isHDR: true))
+        XCTAssertNil(hdrSlot["freesync"])
+        XCTAssertEqual(hdrSlot["picture_backlight"], "90")
+
+        // Apply active picture slot in HDR
+        let slotReport = try engine.applyActivePictureSlot(isHDR: true, device: monitor)
+        XCTAssertEqual(slotReport?.ok, true)
+        XCTAssertEqual(monitor.values["picture_backlight"], "90")
+
+        // Apply full preset in SDR vs HDR
+        try engine.apply(id: preset.id, device: monitor, isHDR: false)
+        XCTAssertEqual(monitor.values["picture_mode"], "14")
+        XCTAssertEqual(monitor.values["picture_backlight"], "35")
+        XCTAssertEqual(monitor.values["freesync"], "0")
+
+        try engine.apply(id: preset.id, device: monitor, isHDR: true)
+        XCTAssertEqual(monitor.values["picture_mode"], "18")
+        XCTAssertEqual(monitor.values["picture_backlight"], "90")
+        XCTAssertEqual(monitor.values["freesync"], "0")
+
+        // Delete active preset restores baseline in current HDR state
+        try engine.delete(id: preset.id, device: monitor, isHDR: true)
+        XCTAssertNil(engine.configuration.activePresetID)
+        XCTAssertEqual(monitor.values["picture_backlight"], "90")
+        XCTAssertEqual(monitor.values["freesync"], "1")
+    }
 }

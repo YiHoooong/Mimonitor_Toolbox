@@ -167,11 +167,20 @@ struct ToolsView: View {
 
                 // HDR / SDR 分区控光记忆
                 SectionCard(title: "HDR/SDR 分区控光记忆") {
-                    Toggle("按信号分别记忆精密控光（基于 macOS EDR 判断 HDR）", isOn: Binding(
-                        get: { state.effectiveHdrMemoryEnabled },
-                        set: { state.toggleHdrMemory($0) }
-                    ))
+                    Toggle(
+                        state.isMonitorSideHDRDetectionActive
+                            ? "按信号分别记忆精密控光（各显示器独立检测 HDR/SDR）"
+                            : "按信号分别记忆精密控光（基于 macOS EDR 判断 HDR）",
+                        isOn: Binding(
+                            get: { state.effectiveHdrMemoryEnabled },
+                            set: { state.toggleHdrMemory($0) }
+                        )
+                    )
                     .disabled(state.memoriesSuspendedByPreset)
+                    if state.isMonitorSideHDRDetectionActive {
+                        Text("自动按各显示器自身 HDR/SDR 信号切换对应精密控光档位，避免多屏互相干扰。")
+                            .font(.caption).foregroundColor(.secondary)
+                    }
                     Toggle("托管到显示器端（支持其他信源 & 关软件生效）", isOn: Binding(
                         get: { state.hdrMemoryOnDevice },
                         set: { state.toggleHdrMemoryOnDevice($0) }

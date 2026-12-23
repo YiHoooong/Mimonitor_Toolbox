@@ -337,10 +337,12 @@ private struct MenuBarPresetPicker: View {
                     isEnabled: state.isConnected && !state.isPresetOperationInFlight,
                     baselineEnabled: state.activePresetID == nil || state.canRestoreBaseline,
                     onSelect: { id in
+                        let targetPresetID: String? = (id == PicturePreset.baselineID) ? nil : id
                         guard id != (state.activePresetID ?? PicturePreset.baselineID)
-                            || state.presetConfiguration.applicationIncomplete else { return }
-                        if id == PicturePreset.baselineID { state.restoreBaseline() }
-                        else { state.applyPreset(id: id) }
+                            || state.presetConfiguration.applicationIncomplete
+                            || hasSyncedTargetNotUsing(targetPresetID) else { return }
+                        if id == PicturePreset.baselineID { state.restoreBaselineFromUI() }
+                        else { state.applyPresetFromUI(id: id) }
                     }
                 )
                 .accessibilityLabel("预设模式")
@@ -348,6 +350,21 @@ private struct MenuBarPresetPicker: View {
             }
             .frame(height: 24)
             .disabled(!state.isConnected || state.isPresetOperationInFlight)
+        }
+    }
+
+    private func hasSyncedTargetNotUsing(_ presetID: String?) -> Bool {
+        guard state.multiDeviceModeEnabled, state.multiDeviceSyncEnabled else { return false }
+        let targets = MultiDeviceSlotPolicy.presetActionTargetIPs(
+            multiDeviceModeEnabled: state.multiDeviceModeEnabled,
+            multiDeviceSyncEnabled: state.multiDeviceSyncEnabled,
+            activeIP: state.adb.ip,
+            connectedIPs: state.connectedSessionIPs,
+            syncTargetIPs: state.syncTargetIPs
+        )
+        let using = Set(state.devicesUsingPreset(presetID))
+        return targets.contains { ip in
+            ip != state.adb.ip && !using.contains(ip)
         }
     }
 }

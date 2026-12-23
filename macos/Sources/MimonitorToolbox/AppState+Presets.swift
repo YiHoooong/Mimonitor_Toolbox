@@ -4,29 +4,57 @@ import MimonitorPresetCore
 
 extension AppState {
     var activePresetID: String? {
-        presetConfiguration.activeDeviceIdentity == adb.ip ? presetConfiguration.activePresetID : nil
+        if multiDeviceModeEnabled {
+            return multiDeviceActivePresetID(forIP: adb.ip)
+        }
+        return presetConfiguration.activeDeviceIdentity == adb.ip ? presetConfiguration.activePresetID : nil
     }
     var activePresetName: String {
         presetConfiguration.presets.first { $0.id == activePresetID }?.name ?? "无预设"
     }
+    var activePresetHdrSlot: String? {
+        guard let isHDR = hdrLastState else { return nil }
+        return isHDR ? "HDR" : "SDR"
+    }
+    var activePresetBannerText: String {
+        let name = activePresetName
+        if let slot = activePresetHdrSlot {
+            return "当前使用的预设「\(name)」· \(slot)，画质改动将保存到 \(slot) 配置"
+        }
+        return "当前使用的预设「\(name)」，修改的内容将保存到预设"
+    }
     var presetControlPolicy: PresetControlPolicy {
         PresetControlPolicy(configuration: presetConfiguration, deviceIdentity: adb.ip, isSwitching: isPresetBusy)
     }
-    var memoriesSuspendedByPreset: Bool { presetControlPolicy.memoriesLocked }
+    var memoriesSuspendedByPreset: Bool {
+        if multiDeviceModeEnabled {
+            return activePresetID != nil || isPresetBusy || presetConfiguration.applicationIncomplete
+        }
+        return presetControlPolicy.memoriesLocked
+    }
     var effectiveHdrMemoryEnabled: Bool {
-        presetControlPolicy.effectiveMemoryEnabled(savedPreference: hdrMemoryEnabled)
+        hdrMemoryEnabled && !memoriesSuspendedByPreset
+    }
+    var effectiveHdrPictureModeFollowEnabled: Bool {
+        hdrPictureModeFollowEnabled && !memoriesSuspendedByPreset
     }
     var effectiveFreesyncMemoryEnabled: Bool {
-        presetControlPolicy.effectiveMemoryEnabled(savedPreference: freesyncMemoryEnabled)
+        freesyncMemoryEnabled && !memoriesSuspendedByPreset
     }
     var canRestoreBaseline: Bool {
-        isConnected && presetConfiguration.baseline?.deviceIdentity == adb.ip
-            && !(presetConfiguration.baseline?.values.isEmpty ?? true)
+        if multiDeviceModeEnabled {
+            return canRestoreMultiDeviceBaseline
+        }
+        return isConnected && presetConfiguration.baseline?.deviceIdentity == adb.ip
+            && !(presetConfiguration.baseline?.isEmpty ?? true)
     }
 
     func startPresetFeatures() {
         presetConfiguration = presetEngine.configuration
         if let error = presetEngine.loadError { presetError = error; log(error) }
+        if multiDeviceModeEnabled {
+            seedMultiDevicePresetStateOnStartup()
+        }
         presetTimer = Timer(timeInterval: 15, repeats: true) { [weak self] _ in
             self?.checkAutomaticTasks()
         }
@@ -37,7 +65,7 @@ extension AppState {
         updateAutomaticTaskStatus()
     }
 
-    private func currentMinute() -> Int {
+    func currentMinute() -> Int {
         let parts = Calendar.current.dateComponents([.hour, .minute], from: Date())
         return (parts.hour ?? 0) * 60 + (parts.minute ?? 0)
     }
@@ -81,167 +109,68 @@ extension AppState {
                presetConfiguration.session?.occurrenceStart == PresetSchedule.occurrenceStart(wanted, minute: minute),
                !presetConfiguration.applicationIncomplete { return }
         } else if presetConfiguration.session == nil { return }
-        if let wanted, wanted.deferWhileHDR,
-           HDRDetector.isHDR(pictureMode: currentValues["picture_mode"]) { return }
+        let isHDR = currentHdrSignalState()
+        if let wanted, wanted.deferWhileHDR, isHDR { return }
         let targetID = wanted?.presetID ?? presetConfiguration.session?.previousPresetID
         let targetName = presetConfiguration.presets.first { $0.id == targetID }?.name ?? "无预设"
         runPresetOperation("自动任务切换", automatic: true, refresh: true,
                            switchHUDTitle: "预设：\(targetName)") { engine, device in
             // The device queue may have been busy. Do not execute a window that already ended.
-            try engine.reconcile(minute: self.currentMinute(), device: device,
-                                 isHDR: HDRDetector.isHDR(pictureMode: self.currentValues["picture_mode"]))
-        }
-    }
-
-    /// 多屏指定屏幕任务：时段起点幂等，向勾选且在线的屏幕逐台应用预设（不管理单屏会话/还原）。
-    private func runMultiTargetTask(_ task: ScheduledPresetTask, minute: Int) {
-        guard let occurrence = PresetSchedule.occurrenceStart(task, minute: minute) else { return }
-        if multiTaskAppliedOccurrence[task.id] == occurrence { return }
-        guard task.presetID != PicturePreset.baselineID,
-              let values = presetConfiguration.presets.first(where: { $0.id == task.presetID })?.values,
-              !values.isEmpty else { return }
-        let targets: [(String, AdbClient)] = task.targetIPs.compactMap { ip in
-            guard let client = sessionClients[ip],
-                  let session = multiDevicePool.sessions[ip], session.isConnected else { return nil }
-            if task.deferWhileHDR,
-               HDRDetector.isHDR(pictureMode: session.currentValues["picture_mode"]) { return nil }
-            return (ip, client)
-        }
-        guard !targets.isEmpty else { return }  // 全离线或全被 HDR 延迟：下一轮再判断
-        multiTaskAppliedOccurrence[task.id] = occurrence
-        let name = presetConfiguration.presets.first { $0.id == task.presetID }?.name ?? "预设"
-        let presetID = task.presetID
-        deviceQueue.async {
-            for (ip, client) in targets {
-                let device = AdbPresetDevice(adb: client, identity: ip)
-                do {
-                    let report = try device.apply(values)
-                    DispatchQueue.main.async {
-                        self.log("[自动任务·\(ip)] 应用 \(name)：\(report.summary)")
-                        self.setDevicePreset(ip: ip, id: presetID)
-                        var updated = self.multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
-                        updated.loadedPages.subtract(["picture", "game", "source"])
-                        self.multiDevicePool.upsert(updated)
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.log("[自动任务·\(ip)] 应用 \(name) 失败：\(error.localizedDescription)")
-                    }
-                }
-            }
+            try engine.reconcile(minute: self.currentMinute(), device: device, isHDR: isHDR)
         }
     }
 
     func createPreset(name: String) {
+        let isHDR = currentHdrSignalState()
         runPresetOperation("新建预设", navigateToPicture: true) { engine, device in
             guard let device else { throw PresetError("请先连接显示器") }
-            try engine.create(name: name, device: device)
+            try engine.create(name: name, device: device, isHDR: isHDR)
         }
     }
+
+    /// UI 统一应用预设入口：单屏走纯单屏路径，多屏委托给 `AppState+MultiDevicePresets.swift`。
+    func applyPresetFromUI(id: String, edit: Bool = false) {
+        if multiDeviceModeEnabled {
+            applyMultiDevicePresetFromUI(id: id, edit: edit)
+        } else {
+            applyPreset(id: id, edit: edit)
+        }
+    }
+
+    /// UI 统一还原「无预设」入口：单屏走纯单屏路径，多屏委托给 `AppState+MultiDevicePresets.swift`。
+    func restoreBaselineFromUI(edit: Bool = false) {
+        if multiDeviceModeEnabled {
+            restoreMultiDeviceBaselineFromUI(edit: edit)
+        } else {
+            restoreBaseline(edit: edit)
+        }
+    }
+
     func applyPreset(id: String, edit: Bool = false) {
         if edit && activePresetID == id && !isPresetOperationInFlight && !presetConfiguration.applicationIncomplete {
             requestedPage = .picture
             return
         }
+        let isHDR = currentHdrSignalState()
         let name = presetConfiguration.presets.first { $0.id == id }?.name ?? "预设"
         runPresetOperation("应用预设", refresh: true, navigateToPicture: edit,
                            switchHUDTitle: "预设：\(name)") { engine, device in
             guard let device else { throw PresetError("请先连接显示器") }
-            try engine.apply(id: id, device: device)
-        }
-    }
-    /// 把预设应用到指定屏幕集合（仅多屏模式）：活跃屏走引擎（保留基线/自动保存），其余屏直写并记录“当前预设”。
-    func applyPresetToDevices(id: String, ips: [String]) {
-        guard multiDeviceModeEnabled else {
-            if ips.contains(adb.ip) { applyPreset(id: id) }
-            return
-        }
-        guard let preset = presetConfiguration.presets.first(where: { $0.id == id }) else { return }
-        let values = preset.values
-        let wantsActive = ips.contains(adb.ip)
-        let others: [(String, AdbClient)] = ips.compactMap { ip in
-            guard ip != adb.ip, let client = sessionClients[ip],
-                  multiDevicePool.sessions[ip]?.isConnected == true else { return nil }
-            return (ip, client)
-        }
-        for (ip, _) in others { setDevicePreset(ip: ip, id: id) }
-        if wantsActive, isConnected {
-            applyPreset(id: id)   // 引擎路径，完成时会同步活跃屏标记
-        }
-        guard !others.isEmpty else { return }
-        let name = preset.name
-        let needBaselineIPs = others.map(\.0).filter { deviceBaselines[$0] == nil }
-        deviceQueue.async {
-            // 首次向非活跃屏写入预设前，捕获它当前状态作为「无预设」基线，供之后按屏还原。
-            for (ip, client) in others where needBaselineIPs.contains(ip) {
-                let d = AdbPresetDevice(adb: client, identity: ip)
-                if let base = try? d.capture(), !base.isEmpty {
-                    DispatchQueue.main.async { self.setDeviceBaseline(ip: ip, values: base) }
-                }
-            }
-            for (ip, client) in others {
-                let device = AdbPresetDevice(adb: client, identity: ip)
-                do {
-                    let report = try device.apply(values)
-                    DispatchQueue.main.async {
-                        self.log("[预设·\(ip)] 应用 \(name)：\(report.summary)")
-                        var updated = self.multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
-                        updated.loadedPages.subtract(["picture", "game", "source"])
-                        self.multiDevicePool.upsert(updated)
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.log("[预设·\(ip)] 应用 \(name) 失败：\(error.localizedDescription)")
-                    }
-                }
-            }
+            try engine.apply(id: id, device: device, isHDR: isHDR)
         }
     }
 
-    /// 把预设应用到指定屏幕集合...（多屏「无预设」按屏还原）。
-    func restoreBaselineToDevices(ips: [String]) {
-        guard multiDeviceModeEnabled else {
-            if ips.contains(adb.ip) || ips.isEmpty { restoreBaseline() }
-            return
-        }
-        if ips.contains(adb.ip), isConnected { restoreBaseline() }  // 活跃屏走引擎基线
-        let others = ips.filter { $0 != adb.ip }
-        let targets: [(String, AdbClient, [String: String])] = others.compactMap { ip in
-            guard let client = sessionClients[ip], multiDevicePool.sessions[ip]?.isConnected == true,
-                  let base = deviceBaselines[ip], !base.isEmpty else { return nil }
-            return (ip, client, base)
-        }
-        for ip in others { setDevicePreset(ip: ip, id: nil) }
-        guard !targets.isEmpty else { return }
-        deviceQueue.async {
-            for (ip, client, base) in targets {
-                let device = AdbPresetDevice(adb: client, identity: ip)
-                do {
-                    let report = try device.apply(base)
-                    DispatchQueue.main.async {
-                        self.log("[无预设·\(ip)] 还原基线：\(report.summary)")
-                        var updated = self.multiDevicePool.sessions[ip] ?? DeviceSession(ip: ip)
-                        updated.loadedPages.subtract(["picture", "game", "source"])
-                        self.multiDevicePool.upsert(updated)
-                    }
-                } catch {
-                    DispatchQueue.main.async {
-                        self.log("[无预设·\(ip)] 还原基线失败：\(error.localizedDescription)")
-                    }
-                }
-            }
-        }
-    }
     func restoreBaseline(edit: Bool = false) {
         if edit && isConnected && activePresetID == nil && !isPresetOperationInFlight
             && !presetConfiguration.applicationIncomplete {
             requestedPage = .picture
             return
         }
+        let isHDR = currentHdrSignalState()
         runPresetOperation("应用无预设", refresh: true, navigateToPicture: edit,
                            switchHUDTitle: "预设：无预设") { engine, device in
             guard let device else { throw PresetError("请先连接显示器") }
-            try engine.restore(device: device)
+            try engine.restore(device: device, isHDR: isHDR)
         }
     }
     func renamePreset(id: String, name: String) {
@@ -253,9 +182,14 @@ extension AppState {
         }
     }
     func deletePreset(id: String) {
+        if multiDeviceModeEnabled {
+            deleteMultiDevicePreset(id: id)
+            return
+        }
+        let isHDR = currentHdrSignalState()
         let hudTitle = presetConfiguration.activePresetID == id ? "预设：无预设" : nil
         runPresetOperation("删除预设", refresh: true, switchHUDTitle: hudTitle) { engine, device in
-            try engine.delete(id: id, device: device)
+            try engine.delete(id: id, device: device, isHDR: isHDR)
         }
     }
     func saveAutomaticTask(_ task: ScheduledPresetTask) {
@@ -298,7 +232,7 @@ extension AppState {
         }
     }
 
-    private func schedulePresetSave(id: String, request: Int, revision: Int, delay: TimeInterval) {
+    func schedulePresetSave(id: String, request: Int, revision: Int, delay: TimeInterval) {
         let save = DispatchWorkItem { [weak self] in
             guard let self else { return }
             self.pendingPresetSave = nil
@@ -309,13 +243,91 @@ extension AppState {
                 self.schedulePresetSave(id: id, request: request, revision: revision, delay: 0.5)
                 return
             }
+            let isHDR = self.currentHdrSignalState()
+            if self.multiDeviceModeEnabled {
+                self.synchronizeMultiDevicePreset(id: id, ip: self.adb.ip, client: self.adb, isHDR: isHDR)
+                return
+            }
             self.runPresetOperation("自动保存当前预设", automatic: true, flushAutosave: false) { engine, device in
                 guard let device else { throw PresetError("显示器暂不可用，待连接恢复后保存") }
-                try engine.synchronize(id: id, device: device)
+                try engine.synchronize(id: id, device: device, isHDR: isHDR)
             }
         }
         pendingPresetSave = save
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: save)
+    }
+
+    /// HDR <-> SDR 切换时防抖应用当前活跃预设的对应画面槽位（跳过 FreeSync/声音等共享键，不触发自动保存）。
+    func scheduleActivePresetSlotForHdrChange(isHDR: Bool, delay: TimeInterval = 0.65) {
+        cancelPendingHdrPresetSlotApply()
+        let request = connectionIntent.generation
+        let work = DispatchWorkItem { [weak self] in
+            self?.applyActivePresetSlotForHdrChange(isHDR: isHDR, request: request)
+        }
+        pendingHdrPresetSlotWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
+    }
+
+    func applyActivePresetSlotForHdrChange(isHDR: Bool, request: Int? = nil) {
+        if multiDeviceModeEnabled {
+            applyMultiDeviceActivePresetSlotForHdrChange(isHDR: isHDR, request: request)
+            return
+        }
+        pendingHdrPresetSlotWork = nil
+        let targetRequest = request ?? connectionIntent.generation
+        guard isConnected, connectionIntent.isCurrent(targetRequest),
+              !RegisterMap.isScreenOffOnline(currentValues) else { return }
+        if let currentHdr = hdrLastState, currentHdr != isHDR { return }
+        guard let activeID = activePresetID, !presetConfiguration.applicationIncomplete else { return }
+        if isPresetOperationInFlight || hasPendingDeviceControls {
+            scheduleActivePresetSlotForHdrChange(isHDR: isHDR, delay: 0.4)
+            return
+        }
+
+        let identity = adb.ip
+        let presetName = activePresetName
+        let slotLabel = isHDR ? "HDR" : "SDR"
+        invalidateMediaBrightnessForExternalWrite()
+
+        deviceQueue.async {
+            let stillValid = DispatchQueue.main.sync {
+                self.isConnected && self.connectionIntent.isCurrent(targetRequest)
+                    && self.adb.ip == identity && self.activePresetID == activeID
+                    && !self.presetConfiguration.applicationIncomplete
+            }
+            guard stillValid else { return }
+            let device = AdbPresetDevice(adb: self.adb, identity: identity)
+            guard let slotValues = self.presetEngine.activePictureSlotValues(forDeviceIdentity: identity, isHDR: isHDR),
+                  !slotValues.isEmpty else { return }
+            do {
+                let report = try self.adb.transaction {
+                    try self.presetEngine.applyActivePictureSlot(isHDR: isHDR, device: device)
+                }
+                DispatchQueue.main.async {
+                    guard self.isConnected, self.connectionIntent.isCurrent(targetRequest),
+                          self.adb.ip == identity else { return }
+                    for (k, v) in slotValues {
+                        self.currentValues[k] = v
+                    }
+                    if let modeStr = slotValues["picture_mode"] {
+                        self.currentValues.removeValue(forKey: "picture_preset_scenario")
+                        if let modeInt = Int(modeStr) {
+                            self.recordStablePrimaryPictureMode(modeInt, hdrState: isHDR)
+                        }
+                    }
+                    self.reconcileCrosshairModeState()
+                    let summary = report?.summary ?? "完成"
+                    self.log("[预设·\(slotLabel)] 自动应用「\(presetName)」\(slotLabel) 画质配置：\(summary)")
+                    HUDWindow.shared.show(title: "预设：\(presetName)", value: "\(slotLabel) 配置")
+                    self.forceRefreshPage("picture")
+                    self.forceRefreshPage("game")
+                }
+            } catch {
+                DispatchQueue.main.async {
+                    self.log("[预设·\(slotLabel)] 自动应用「\(presetName)」\(slotLabel) 画质配置失败：\(error.localizedDescription)")
+                }
+            }
+        }
     }
 
     private func runPresetOperation(_ label: String, automatic: Bool = false, refresh: Bool = false,
@@ -323,6 +335,9 @@ extension AppState {
                                     switchHUDTitle: String? = nil,
                                     operation: @escaping (PresetEngine, AdbPresetDevice?) throws -> Void) {
         guard !isPresetOperationInFlight else { return }
+        cancelPendingHdrModeFollow()
+        cancelPendingHdrPresetSlotApply()
+        let isHDR = currentHdrSignalState()
         let request = connectionIntent.generation
         let identity = adb.ip
         let connected = isConnected
@@ -358,7 +373,13 @@ extension AppState {
                     if flushAutosave, let saveID, let device {
                         // Never save mixed values from a failed application into the original preset.
                         if !self.presetEngine.configuration.applicationIncomplete {
-                            try self.presetEngine.synchronize(id: saveID, device: device)
+                            do {
+                                try self.presetEngine.synchronize(id: saveID, device: device, isHDR: isHDR)
+                            } catch {
+                                DispatchQueue.main.async {
+                                    self.log("切换前保存当前预设失败（继续执行）：\(error.localizedDescription)")
+                                }
+                            }
                         }
                         savedEdits = true
                     }

@@ -17,18 +17,41 @@ import CoreGraphics
 /// 两者取或：只用主机侧会在显示器切换到别的信号源（游戏机等）时失效；
 /// 只用显示器侧则可能被手动选的 HDR 模式误触发。
 enum HDRDetector {
-    /// 主机侧：任意外接显示器处于 HDR 模式。
+    /// 主机侧 HDR 状态：
+    /// - 存在外接显示器时，返回任意外接屏是否处于 HDR（potential EDR > 1.0）；
+    /// - 无外接显示器（仅内建屏或无外接屏信号）时返回 nil，由调用方回退到显示器侧 picture_mode 判定。
     ///
     /// 必须排除内建屏 —— 它的 potential EDR 恒为 2.0，不排除的话永远判成 HDR。
-    static func hostSideHDR() -> Bool {
+    static func hostSideHDRState() -> Bool? {
+        var foundExternal = false
         for screen in NSScreen.screens {
             guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
             else { continue }
             let displayID = CGDirectDisplayID(num.uint32Value)
             if CGDisplayIsBuiltin(displayID) != 0 { continue }
+            foundExternal = true
             if screen.maximumPotentialExtendedDynamicRangeColorComponentValue > 1.0 { return true }
         }
-        return false
+        return foundExternal ? false : nil
+    }
+
+    /// 主机侧：当前连接的外接显示器数量（排除内建屏）。
+    static func externalDisplayCount() -> Int {
+        var count = 0
+        for screen in NSScreen.screens {
+            guard let num = screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber
+            else { continue }
+            let displayID = CGDirectDisplayID(num.uint32Value)
+            if displayID != 0 && CGDisplayIsBuiltin(displayID) == 0 {
+                count += 1
+            }
+        }
+        return count
+    }
+
+    /// 主机侧：任意外接显示器处于 HDR 模式。
+    static func hostSideHDR() -> Bool {
+        hostSideHDRState() ?? false
     }
 
     /// 显示器侧：当前画面模式属于 HDR 模式集合。
@@ -36,9 +59,13 @@ enum HDRDetector {
         RegisterMap.isHDRPictureMode(pictureMode)
     }
 
-    /// 综合判定。
+    /// 综合判定：有外接屏时优先采用主机侧 EDR 状态（避免关掉 HDR 后被缓存的旧 picture_mode 锁死为 HDR），
+    /// 无外接屏时回退到显示器侧 picture_mode。
     static func isHDR(pictureMode: String?) -> Bool {
-        hostSideHDR() || monitorSideHDR(pictureMode: pictureMode)
+        if let host = hostSideHDRState() {
+            return host
+        }
+        return monitorSideHDR(pictureMode: pictureMode)
     }
 
     /// 主机侧是否具备 HDR 能力（潜在 EDR > 1），与「当前是否开启」无关。
