@@ -39,7 +39,7 @@ fileprivate enum Guardian {
         "\(legacyPackage)/\(legacyPackage).AdbGuardianAccessibilityService"
 }
 
-fileprivate struct GuardianStatus {
+struct GuardianStatus {
     let installed: Bool
     let pid: String
     let accessibility: Bool
@@ -52,16 +52,23 @@ fileprivate struct GuardianStatus {
     let stopped: Bool
     /// 设备上是否还装着旧包名的版本
     var legacyInstalled: Bool = false
+    /// 这次 shell 根本没读到（空响应 / offline 类报错 / 字段不齐）：状态是"未知"，不是"六项全坏"。
+    var readFailed: Bool = false
+    var readFailureDetail: String = ""
 
     var ok: Bool {
         // adb_wifi_enabled 由固件按 BSSID 管理、5G 下会反复置 0，不影响 5555 TCP ADB，故不参与健康判定。
-        installed && !pid.isEmpty && adbEnabled
+        !readFailed && installed && !pid.isEmpty && adbEnabled
             && servicePort == "5555" && persistPort == "5555"
             && adbd == "running" && accessibility && mask == "-134250497" && !stopped
             && !legacyInstalled
     }
 
     var summary: String {
+        if readFailed {
+            let detail = readFailureDetail.isEmpty ? "设备未响应" : readFailureDetail
+            return "状态：⚠️ 检测失败（\(detail)），请稍后重试"
+        }
         if legacyInstalled {
             return "状态：⚠️ 检测到旧版本 AdbGuardian，需要升级"
         }
@@ -77,6 +84,60 @@ fileprivate struct GuardianStatus {
         if mask != "-134250497" { parts.append("保活白名单 mask 异常") }
         if parts.isEmpty { return "状态：已安装（部分检查未通过）" }
         return "状态：⚠️ \(parts.joined(separator: " / "))"
+    }
+
+    /// 解析合并 shell 的输出。
+    /// script 无条件 echo 11 个 key，shell 跑通时 key 一定齐；整段为空、只有 adb 的
+    /// offline/not found 类报错、或 key 不齐 = 这次根本没读到，属于"未知"而非"全坏"。
+    /// （Python 原版 _read_guardian_status 有此守卫，空响应时抛"设备未响应"。）
+    static func parse(raw: String) -> GuardianStatus {
+        var fields: [String: String] = [:]
+        for line in raw.split(separator: "\n") {
+            guard line.hasPrefix("__"), let eq = line.firstIndex(of: "=") else { continue }
+            let key = String(line[..<eq])
+            let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+            fields[key] = val
+        }
+        let expectedKeys = ["__ACC__", "__PATH__", "__PID__", "__MASK__", "__ADB_EN__", "__WIFI_EN__",
+                            "__SRV_PORT__", "__PERSIST_PORT__", "__ADBD__", "__STOPPED__", "__LEGACY__"]
+        let lower = raw.lowercased()
+        let disconnectedMarkers = ["offline", "unauthorized", "no devices", "not found", "cannot", "failed", "error:"]
+        let missingKeys = expectedKeys.filter { fields[$0] == nil }
+        if !missingKeys.isEmpty || disconnectedMarkers.contains(where: { lower.contains($0) }) {
+            let firstLine = raw.split(separator: "\n", omittingEmptySubsequences: true)
+                .first.map { $0.trimmingCharacters(in: .whitespaces) } ?? ""
+            let detail = firstLine.isEmpty ? "设备未响应" : String(firstLine.prefix(120))
+            return GuardianStatus(
+                installed: false, pid: "", accessibility: false, adbEnabled: false,
+                adbWifiEnabled: false, servicePort: "", persistPort: "", adbd: "", mask: "",
+                stopped: false, readFailed: true, readFailureDetail: detail
+            )
+        }
+        let acc = fields["__ACC__"] ?? ""
+        let path = fields["__PATH__"] ?? ""
+        let pid = fields["__PID__"] ?? ""
+        let mask = fields["__MASK__"] ?? ""
+        let adbEnabled = fields["__ADB_EN__"] ?? ""
+        let wifiEnabled = fields["__WIFI_EN__"] ?? ""
+        let servicePort = fields["__SRV_PORT__"] ?? ""
+        let persistPort = fields["__PERSIST_PORT__"] ?? ""
+        let adbd = fields["__ADBD__"] ?? ""
+        let stopped = !(fields["__STOPPED__"] ?? "").isEmpty
+        let legacyPath = fields["__LEGACY__"] ?? ""
+
+        return GuardianStatus(
+            installed: !path.isEmpty && path.hasPrefix("package:"),
+            pid: pid,
+            accessibility: acc.contains(Guardian.accessibility),
+            adbEnabled: adbEnabled == "1",
+            adbWifiEnabled: wifiEnabled == "1",
+            servicePort: servicePort,
+            persistPort: persistPort,
+            adbd: adbd,
+            mask: mask,
+            stopped: stopped,
+            legacyInstalled: legacyPath.hasPrefix("package:")
+        )
     }
 }
 
@@ -2950,7 +3011,7 @@ final class AppState: ObservableObject {
                       self.adb.ip == identity else { return }
                 self.guardianStatus = s.summary
                 // 把结论一起写进日志：只写"检测完成"的话，导出日志看不到守护到底正不正常
-                self.log("ADB 保活守护检测完成 —— \(s.summary)")
+                self.log(s.readFailed ? "ADB 保活守护检测失败 —— \(s.summary)" : "ADB 保活守护检测完成 —— \(s.summary)")
                 if s.legacyInstalled {
                     self.log("检测到旧版本 AdbGuardian（\(Guardian.legacyPackage)），等待用户确认升级")
                     self.guardianMigrationPrompt = true
@@ -3154,39 +3215,10 @@ final class AppState: ObservableObject {
         echo "__STOPPED__=$(dumpsys package \(pkg) 2>/dev/null | grep -m1 'stopped=true')"; \
         echo "__LEGACY__=$(pm path \(legacy) 2>/dev/null)"
         """
-        let raw = adb.shell(script)
-        var fields: [String: String] = [:]
-        for line in raw.split(separator: "\n") {
-            guard line.hasPrefix("__"), let eq = line.firstIndex(of: "=") else { continue }
-            let key = String(line[..<eq])
-            let val = String(line[line.index(after: eq)...]).trimmingCharacters(in: .whitespacesAndNewlines)
-            fields[key] = val
-        }
-        let acc = fields["__ACC__"] ?? ""
-        let path = fields["__PATH__"] ?? ""
-        let pid = fields["__PID__"] ?? ""
-        let mask = fields["__MASK__"] ?? ""
-        let adbEnabled = fields["__ADB_EN__"] ?? ""
-        let wifiEnabled = fields["__WIFI_EN__"] ?? ""
-        let servicePort = fields["__SRV_PORT__"] ?? ""
-        let persistPort = fields["__PERSIST_PORT__"] ?? ""
-        let adbd = fields["__ADBD__"] ?? ""
-        let stopped = !(fields["__STOPPED__"] ?? "").isEmpty
-        let legacyPath = fields["__LEGACY__"] ?? ""
-
-        return GuardianStatus(
-            installed: !path.isEmpty && path.hasPrefix("package:"),
-            pid: pid,
-            accessibility: acc.contains(Guardian.accessibility),
-            adbEnabled: adbEnabled == "1",
-            adbWifiEnabled: wifiEnabled == "1",
-            servicePort: servicePort,
-            persistPort: persistPort,
-            adbd: adbd,
-            mask: mask,
-            stopped: stopped,
-            legacyInstalled: legacyPath.hasPrefix("package:")
-        )
+        // 不做内联重试：这次没读到就报"检测失败"，下一次连接成功/断线恢复（6 秒探活）
+        // 或手动点"检测状态"时会重新检测。重连刚完成时的偶发空响应至多留一条检测失败日志，
+        // 不再误报成六项全坏。
+        return GuardianStatus.parse(raw: adb.shell(script))
     }
 
     // MARK: - HDR / SDR 分区控光记忆
