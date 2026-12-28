@@ -1,0 +1,110 @@
+name: macOS Runner Retry
+
+on:
+  workflow_run:
+    workflows: ["macOS Build"]
+    types:
+      - completed
+
+permissions:
+  actions: write
+  contents: read
+
+jobs:
+  retry-starved-macos:
+    runs-on: ubuntu-latest
+    if: >-
+      (github.event.workflow_run.conclusion == 'failure' || github.event.workflow_run.conclusion == 'cancelled')
+      && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch')
+    steps:
+      - name: Re-queue runner-starved macOS Build
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_ATTEMPT: ${{ github.event.workflow_run.run_attempt }}
+          HEAD_BRANCH: ${{ github.event.workflow_run.head_branch }}
+        run: |
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import time
+          from datetime import datetime
+
+          MAX_ATTEMPTS = 5
+          MIN_QUEUE_SECONDS = 600
+          RETRY_DELAY_SECONDS = 45
+
+          repo = os.environ["REPO"]
+          run_id = int(os.environ["RUN_ID"])
+          attempt = int(os.environ["RUN_ATTEMPT"])
+          head_branch = os.environ["HEAD_BRANCH"].strip()
+
+          def gh_json(endpoint):
+              out = subprocess.check_output(["gh", "api", endpoint], text=True)
+              return json.loads(out)
+
+          def parse_ts(raw):
+              if not raw:
+                  return None
+              return datetime.fromisoformat(raw.replace("Z", "+00:00"))
+
+          if head_branch != "master" and not head_branch.startswith("v"):
+              print(f"Skip: ref '{head_branch}' is not master or a v* tag.")
+              raise SystemExit(0)
+
+          if attempt >= MAX_ATTEMPTS:
+              print(f"Skip: run {run_id} already reached attempt {attempt}/{MAX_ATTEMPTS}.")
+              raise SystemExit(0)
+
+          jobs_data = gh_json(f"repos/{repo}/actions/runs/{run_id}/attempts/{attempt}/jobs")
+          jobs = jobs_data.get("jobs", [])
+
+          if any(j.get("conclusion") == "failure" for j in jobs):
+              print(f"Skip: run {run_id} has a real failed job.")
+              raise SystemExit(0)
+
+          build_job = next((j for j in jobs if j.get("name") == "build"), None)
+          if not build_job:
+              print(f"Skip: no 'build' job found on run {run_id}.")
+              raise SystemExit(0)
+
+          if build_job.get("conclusion") != "cancelled":
+              print(f"Skip: build job conclusion is {build_job.get('conclusion')!r}, not 'cancelled'.")
+              raise SystemExit(0)
+
+          steps = build_job.get("steps") or []
+          if len(steps) > 0:
+              print(f"Skip: build job already executed {len(steps)} step(s).")
+              raise SystemExit(0)
+
+          started_at = parse_ts(build_job.get("started_at"))
+          completed_at = parse_ts(build_job.get("completed_at"))
+          if not started_at or not completed_at:
+              print("Skip: missing started_at or completed_at timestamps.")
+              raise SystemExit(0)
+
+          queued_seconds = (completed_at - started_at).total_seconds()
+          if queued_seconds < MIN_QUEUE_SECONDS:
+              print(f"Skip: build job cancelled after {queued_seconds:.0f}s (< {MIN_QUEUE_SECONDS}s), likely manual cancel.")
+              raise SystemExit(0)
+
+          runs_data = gh_json(f"repos/{repo}/actions/workflows/macos.yml/runs?per_page=15")
+          newer = [
+              r for r in runs_data.get("workflow_runs", [])
+              if int(r.get("id", 0)) > run_id and (r.get("head_branch") or "").strip() == head_branch
+          ]
+          if newer:
+              print(f"Skip: superseded by newer run {newer[0].get('id')} on '{head_branch}'.")
+              raise SystemExit(0)
+
+          print(
+              f"Detected runner starvation on run {run_id} (ref={head_branch}, "
+              f"attempt={attempt}/{MAX_ATTEMPTS}, queued={queued_seconds:.0f}s). "
+              f"Sleeping {RETRY_DELAY_SECONDS}s before re-queueing..."
+          )
+          time.sleep(RETRY_DELAY_SECONDS)
+          subprocess.check_call(["gh", "api", "-X", "POST", f"repos/{repo}/actions/runs/{run_id}/rerun"])
+          print(f"Triggered rerun for macOS Build run {run_id} (next attempt {attempt + 1}/{MAX_ATTEMPTS}).")
+          PY
