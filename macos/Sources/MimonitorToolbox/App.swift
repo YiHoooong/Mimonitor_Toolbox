@@ -126,6 +126,7 @@ struct MimonitorToolboxApp: App {
         // 默认值为 false 的设置不需要注册——UserDefaults 对 Bool 的内置回退就是 false。
         UserDefaults.standard.register(defaults: [
             "crosshair_game_mode_only": true,
+            "auto_check_updates": true,
         ])
     }
 
@@ -248,6 +249,32 @@ private struct MenuBarPanel: View {
                 .padding(.horizontal, 14)
                 .padding(.top, 6)
                 .padding(.bottom, 8)
+            }
+
+            if let update = state.availableUpdate, !state.updateBannerDismissed {
+                Button {
+                    DockVisibility.showDockIcon()
+                    openWindow(id: "main")
+                    NSApp.activate(ignoringOtherApps: true)
+                    state.showUpdateSheet = true
+                } label: {
+                    HStack(spacing: 6) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundColor(.accentColor)
+                        Text("发现新版本 v\(update.version)")
+                            .font(.callout)
+                        Spacer()
+                        Image(systemName: "chevron.right")
+                            .font(.caption2)
+                            .foregroundColor(.secondary)
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color.accentColor.opacity(0.10), in: RoundedRectangle(cornerRadius: 6))
+                }
+                .buttonStyle(.plain)
+                .padding(.horizontal, 12)
+                .padding(.top, 6)
             }
 
             Divider()

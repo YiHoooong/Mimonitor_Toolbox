@@ -224,6 +224,10 @@ def _load_settings_unlocked(strict=False):
         "preset_snapshot": None,
         # 当前正在使用的预设 id；None = 无预设
         "active_preset_id": None,
+        # 自动检查更新设置
+        "auto_check_updates": True,
+        "last_update_check_ts": 0,
+        "skipped_update_version": "",
     }
     path = get_settings_path()
     data = {}

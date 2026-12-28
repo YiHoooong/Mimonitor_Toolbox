@@ -280,6 +280,8 @@ struct ToolsView: View {
                     }
                 }
 
+                UpdateAboutSectionCard()
+
                 Link("仓库地址：https://github.com/YiHoooong/Mimonitor_Toolbox",
                      destination: URL(string: "https://github.com/YiHoooong/Mimonitor_Toolbox")!)
                     .font(.callout)
@@ -328,6 +330,36 @@ struct ToolsView: View {
             get: { index < state.adjustHotkeys.count ? state.adjustHotkeys[index] : AdjustHotkeyConfig() },
             set: { if index < state.adjustHotkeys.count { state.adjustHotkeys[index] = $0 } }
         )
+    }
+}
+
+struct UpdateAboutSectionCard: View {
+    @EnvironmentObject var state: AppState
+
+    var body: some View {
+        SectionCard(title: "软件更新与关于") {
+            Text("当前版本：\(state.currentAppVersionDisplay)")
+                .font(.callout)
+            Toggle("启动时自动检查更新（每天最多一次）", isOn: $state.autoCheckUpdates)
+            if !state.updateStatusText.isEmpty {
+                Text(state.updateStatusText)
+                    .font(.caption)
+                    .foregroundColor(.secondary)
+            }
+            HStack(spacing: 10) {
+                Button(state.isCheckingUpdates ? "正在检查…" : "检查更新") {
+                    state.checkForUpdates(manual: true)
+                }
+                .disabled(state.isCheckingUpdates)
+                if state.availableUpdate != nil {
+                    Button("查看更新内容") { state.showUpdateSheet = true }
+                        .buttonStyle(.borderedProminent)
+                    Button("跳过此版本") { state.skipAvailableUpdate() }
+                }
+                Button("打开 Releases 页面") { state.openReleasesPage() }
+                Spacer()
+            }
+        }
     }
 }
 

@@ -299,9 +299,17 @@ jobs:
     permissions:
       contents: write   # 只有这一步需要写权限
     steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
       - uses: actions/download-artifact@v4
         with:
           name: mimonitor-macos
+
+      - name: Generate update manifest
+        run: |
+          python3 scripts/generate_update_manifest.py --tag "${GITHUB_REF_NAME}" --output update.json
 
       - uses: softprops/action-gh-release@v2
         with:
@@ -310,3 +318,4 @@ jobs:
           files: |
             *.dmg
             *.zip
+            update.json

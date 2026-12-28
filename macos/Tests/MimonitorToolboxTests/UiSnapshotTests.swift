@@ -322,5 +322,56 @@ final class UiSnapshotTests: XCTestCase {
         )
         XCTAssertTrue(FileManager.default.fileExists(atPath: fileURL.path), "Missing snapshot: \(fileURL.lastPathComponent)")
     }
+
+    func testGenerateIssue47UpdateUiSnapshots() throws {
+        guard ProcessInfo.processInfo.environment["GENERATE_UI_SNAPSHOTS"] == "1" else {
+            throw XCTSkip("Set GENERATE_UI_SNAPSHOTS=1 to render macOS UI snapshots")
+        }
+
+        let dir = try snapshotDirectory()
+        let updateState = AppState()
+        updateState.adb.ip = "192.168.1.20"
+        updateState.connectionStatus = .connected("192.168.1.20")
+        updateState.loadedPages = ["home", "tools"]
+        updateState.availableUpdate = AppUpdateInfo(
+            version: "3.2.4",
+            tag: "v3.2.4",
+            url: UpdateChecker.releasesPageURL.absoluteString,
+            notes: "- 新增分端自动检查更新与新版本提醒\n- 修复 ADB 保活守护检测空响应误报",
+            latestTag: "v3.2.4"
+        )
+        updateState.updateBannerDismissed = false
+        updateState.updateStatusText = "发现新版本 v3.2.4（点击查看更新内容或前往下载）。"
+
+        try renderPNG(
+            ContentView().environmentObject(updateState),
+            width: 1020,
+            height: 660,
+            to: dir.appendingPathComponent("content_view_update_banner.png")
+        )
+
+        try renderPNG(
+            UpdateDetailsSheet().environmentObject(updateState),
+            width: 480,
+            height: 360,
+            to: dir.appendingPathComponent("update_details_sheet.png")
+        )
+
+        try renderPNG(
+            UpdateAboutSectionCard().environmentObject(updateState).padding(24),
+            width: 760,
+            height: 260,
+            to: dir.appendingPathComponent("tools_view_update_card.png")
+        )
+
+        for name in [
+            "content_view_update_banner.png",
+            "update_details_sheet.png",
+            "tools_view_update_card.png",
+        ] {
+            let path = dir.appendingPathComponent(name).path
+            XCTAssertTrue(FileManager.default.fileExists(atPath: path), "Missing snapshot: \(name)")
+        }
+    }
 }
 #endif

@@ -307,6 +307,20 @@ final class AppState: ObservableObject {
     @Published var is4KUI = false
     @Published var freesyncMemoryEnabled = UserDefaults.standard.bool(forKey: "freesync_mode_memory_enabled")
     @Published var hdrMemoryStatusText = ""
+    // 软件更新检查状态
+    @Published var autoCheckUpdates: Bool = (
+        UserDefaults.standard.object(forKey: "auto_check_updates") == nil
+            ? true : UserDefaults.standard.bool(forKey: "auto_check_updates")
+    ) {
+        didSet {
+            UserDefaults.standard.set(autoCheckUpdates, forKey: "auto_check_updates")
+        }
+    }
+    @Published var availableUpdate: AppUpdateInfo? = nil
+    @Published var updateBannerDismissed: Bool = false
+    @Published var isCheckingUpdates: Bool = false
+    @Published var updateStatusText: String = ""
+    @Published var showUpdateSheet: Bool = false
     var ldDeviceSuspendedPushed: Bool?
     private var ldDeviceLastRead: Date?
     private var ldDeviceReading = false
@@ -541,6 +555,7 @@ final class AppState: ObservableObject {
         ) { [weak self] _ in
             self?.cleanupOnExit()
         }
+        scheduleStartupUpdateCheck()
     }
 
     func cancelAllPendingWorkAndTimers() {

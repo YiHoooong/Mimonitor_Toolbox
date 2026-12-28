@@ -50,17 +50,47 @@ struct ContentView: View {
             .listStyle(.sidebar)
             .navigationSplitViewColumnWidth(min: 210, ideal: 228, max: 280)
         } detail: {
-            Group {
-                if let selection {
-                    detailView(for: selection)
-                } else {
-                    Text("请选择一个页面")
-                        .foregroundColor(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+            VStack(spacing: 0) {
+                if let update = state.availableUpdate, !state.updateBannerDismissed {
+                    HStack(spacing: 10) {
+                        Image(systemName: "arrow.down.circle.fill")
+                            .foregroundColor(.accentColor)
+                        Text("发现新版本 v\(update.version)")
+                            .font(.callout.weight(.medium))
+                        Spacer()
+                        Button("查看详情") { state.showUpdateSheet = true }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        Button("跳过此版本") { state.skipAvailableUpdate() }
+                            .buttonStyle(.bordered)
+                            .controlSize(.small)
+                        Button {
+                            state.dismissUpdateBanner()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.caption)
+                                .foregroundColor(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                        .help("本次忽略")
+                    }
+                    .padding(.horizontal, 16)
+                    .padding(.vertical, 8)
+                    .background(Color.accentColor.opacity(0.10))
+                    Divider()
                 }
+                Group {
+                    if let selection {
+                        detailView(for: selection)
+                    } else {
+                        Text("请选择一个页面")
+                            .foregroundColor(.secondary)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                .background(.background)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
-            .background(.background)
         }
         .navigationSplitViewStyle(.balanced)
         // 用户去系统设置授权后切回来，权限状态要自动刷新
@@ -114,6 +144,10 @@ struct ContentView: View {
             }
             Button("知道了", role: .cancel) { state.memcPrompt = nil }
         } message: { Text(state.memcPrompt?.message ?? "") }
+        .sheet(isPresented: $state.showUpdateSheet) {
+            UpdateDetailsSheet()
+                .environmentObject(state)
+        }
     }
 
     @ViewBuilder
@@ -138,5 +172,54 @@ struct ContentView: View {
         case .tools: ToolsView()
         case .remote: RemoteView()
         }
+    }
+}
+
+struct UpdateDetailsSheet: View {
+    @EnvironmentObject var state: AppState
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            if let update = state.availableUpdate {
+                Text("发现新版本 v\(update.version)")
+                    .font(.title3.bold())
+                Text("当前版本：\(state.currentAppVersionDisplay) · 最新版本：v\(update.version)")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                ScrollView {
+                    Text(update.notes.isEmpty ? "暂无详细更新说明，请前往 GitHub Releases 页面查看。" : update.notes)
+                        .font(.callout)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(12)
+                }
+                .frame(minHeight: 120, maxHeight: 260)
+                .background(Theme.control, in: RoundedRectangle(cornerRadius: 8))
+                HStack(spacing: 10) {
+                    Button("跳过此版本") {
+                        state.skipAvailableUpdate()
+                        dismiss()
+                    }
+                    Spacer()
+                    Button("稍后再说") { dismiss() }
+                    Button("前往下载页") {
+                        state.openUpdateDownloadPage()
+                        dismiss()
+                    }
+                    .buttonStyle(.borderedProminent)
+                }
+            } else {
+                Text("当前暂无可用更新")
+                    .font(.callout)
+                    .foregroundColor(.secondary)
+                HStack {
+                    Spacer()
+                    Button("关闭") { dismiss() }
+                }
+            }
+        }
+        .padding(20)
+        .frame(width: 440)
     }
 }

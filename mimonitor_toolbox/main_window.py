@@ -8,8 +8,8 @@ import threading
 import time
 
 from PyQt6 import sip
-from PyQt6.QtCore import QTimer, Qt, pyqtSignal
-from PyQt6.QtGui import QColor, QCursor, QIcon, QPainter, QPixmap
+from PyQt6.QtCore import QTimer, QUrl, Qt, pyqtSignal
+from PyQt6.QtGui import QColor, QCursor, QDesktopServices, QIcon, QPainter, QPixmap
 from PyQt6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -22,6 +22,7 @@ from qfluentwidgets import (
     MenuAnimationType,
     MenuIndicatorType,
     MessageBox,
+    PushButton,
     qconfig,
 )
 
@@ -49,6 +50,14 @@ from .device_features import DeviceFeaturesMixin
 from .display_features import DisplayFeaturesMixin
 from .pages import PagesMixin
 from .presets import BASELINE_PRESET_ID, tray_presets_for_menu
+from .updater import (
+    RELEASES_PAGE_URL,
+    evaluate_update,
+    fetch_update_manifest,
+    get_app_version,
+    parse_semver,
+    should_auto_check,
+)
 from .widgets import (
     CloseConfirmDialog,
     OsdHud,
@@ -98,6 +107,13 @@ def _is_immersive_color_set_lparam(lparam):
         return False
 
 
+def _window_title_base():
+    ver = get_app_version()
+    if parse_semver(ver) is not None:
+        return f"红米 G Pro 27U Toolbox v{ver}"
+    return f"红米 G Pro 27U Toolbox {ver}"
+
+
 def _write_log_line(app_obj, text, ui_visible=True):
     """输出一行日志到控件（可选）与本地日志文件（开启时始终写入）。"""
     if ui_visible:
@@ -138,6 +154,7 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
     reconnect_target_probe_finished = pyqtSignal(int, bool)
     resume_discovery_finished = pyqtSignal(int, list, str)
     daemon_event_signal = pyqtSignal(str, str, str)
+    update_check_finished = pyqtSignal(bool, object, str)
 
     def __init__(self):
         super().__init__()
@@ -158,9 +175,12 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         self._scan_running = False
         self._scan_cancel_event = None
         self._connection_in_progress = False
+        self._available_update = None
+        self._update_banner_dismissed = False
+        self._update_check_in_progress = False
 
         # Window properties
-        self.setWindowTitle("红米 G Pro 27U Toolbox")
+        self.setWindowTitle(_window_title_base())
         # 自动任务卡片一行（原尺寸控件 + 启用开关 + 选项按钮）实测约 926px；
         # 默认收起侧栏时 1100 宽约剩 991px 可放下。展开侧栏会更紧，属小窗口的取舍。
         self.setMinimumSize(1100, 700)
@@ -190,6 +210,7 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         self.reconnect_target_probe_finished.connect(self._finish_reconnect_target_probe)
         self.resume_discovery_finished.connect(self._finish_resume_discovery)
         self.daemon_event_signal.connect(self._on_daemon_watch_event)
+        self.update_check_finished.connect(self._on_update_check_finished)
         set_async_error_handler(self._report_background_error)
 
         # Setup layout and components
@@ -229,6 +250,7 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         QTimer.singleShot(0, self._update_hdr_memory_status_label)
         QTimer.singleShot(0, self._update_freesync_memory_status_label)
         QTimer.singleShot(900, self._auto_connect_on_startup)
+        QTimer.singleShot(4500, self._maybe_auto_check_updates)
         qconfig.themeChangedFinished.connect(self._refresh_theme_sensitive_widgets)
         app_inst = QApplication.instance()
         style_hints = app_inst.styleHints() if app_inst is not None and hasattr(app_inst, "styleHints") else None
@@ -316,6 +338,14 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         status_action = Action(self.status_label.text() or "未连接", menu)
         status_action.setEnabled(False)
         menu.addAction(status_action)
+        if self._available_update is not None and not self._update_banner_dismissed:
+            update_action = Action(
+                FIF.UPDATE,
+                f"发现新版本 v{self._available_update.version}",
+                menu,
+            )
+            update_action.triggered.connect(self._open_update_from_tray)
+            menu.addAction(update_action)
         menu.addSeparator()
 
         entries = {e["id"]: e for e in self.tray_entry_catalog()}
@@ -1161,7 +1191,7 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
             status_suffix = text
             self.status_label.setStyleSheet("color: #107c41; font-weight: bold; font-size: 14px;")
             
-        self.setWindowTitle(f"红米 G Pro 27U Toolbox - {status_suffix}")
+        self.setWindowTitle(f"{_window_title_base()} - {status_suffix}")
 
     def _show_message_box(self, mtype, title, text):
         w = MessageBox(title, text, self)
@@ -1210,6 +1240,167 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
 
     def log_detail(self, m):
         self.detail_log_signal.emit(f"[{time.strftime('%H:%M:%S')}] {m}")
+
+    # ===== 软件更新检查 =====
+
+    def _maybe_auto_check_updates(self):
+        if getattr(self, "_cleanup_done", False) or getattr(self, "is_forcing_exit", False):
+            return
+        if should_auto_check(load_settings()):
+            self.check_for_updates(manual=False)
+
+    def check_for_updates(self, manual=False):
+        if getattr(self, "_update_check_in_progress", False):
+            return
+        if getattr(self, "_cleanup_done", False) or getattr(self, "is_forcing_exit", False):
+            return
+        self._update_check_in_progress = True
+        btn = getattr(self, "btn_check_updates", None)
+        if manual and btn is not None:
+            btn.setEnabled(False)
+        lbl = getattr(self, "update_status_label", None)
+        if manual and lbl is not None:
+            lbl.setText("正在检查更新…")
+
+        def worker():
+            try:
+                info = fetch_update_manifest()
+                self.update_check_finished.emit(bool(manual), info, "")
+            except Exception as exc:
+                self.update_check_finished.emit(bool(manual), None, str(exc))
+
+        threading.Thread(target=worker, daemon=True, name="update-check").start()
+
+    def _on_update_check_finished(self, manual, info, error_text):
+        self._update_check_in_progress = False
+        btn = getattr(self, "btn_check_updates", None)
+        if btn is not None:
+            btn.setEnabled(True)
+        lbl = getattr(self, "update_status_label", None)
+
+        if not manual:
+            update_settings({"last_update_check_ts": int(time.time())})
+
+        if info is None:
+            if manual:
+                if lbl is not None:
+                    lbl.setText("检查更新失败（网络不可达），可直接打开 GitHub Releases 查看。")
+                self.log(f"检查更新失败: {error_text}")
+            else:
+                self.log_detail(f"自动检查更新失败（已忽略）: {error_text}")
+            self._sync_update_ui()
+            return
+
+        settings = load_settings()
+        current_ver = get_app_version()
+        decision = evaluate_update(
+            info,
+            current_version=current_ver,
+            skipped_version=settings.get("skipped_update_version", ""),
+            manual=bool(manual),
+        )
+        if decision == "update_available":
+            self._available_update = info
+            self._update_banner_dismissed = False
+            if lbl is not None:
+                lbl.setText(f"发现新版本 v{info.version}（点击查看更新内容或前往下载）。")
+            self.log(f"发现新版本 v{info.version}")
+            self._sync_update_ui()
+            if manual:
+                self.show_update_details_dialog()
+        elif decision == "dev_build":
+            self._available_update = info
+            self._update_banner_dismissed = not bool(manual)
+            if lbl is not None:
+                lbl.setText(f"当前为开发版本，最新正式版为 v{info.version}。")
+            self._sync_update_ui()
+            if manual:
+                self.show_update_details_dialog()
+        elif decision == "skipped":
+            self._available_update = None
+            if lbl is not None:
+                lbl.setText(f"已跳过版本 v{info.version}。")
+            self._sync_update_ui()
+        else:
+            self._available_update = None
+            if lbl is not None:
+                lbl.setText(f"当前已是最新版本（v{current_ver}）。")
+            if manual:
+                self.log(f"检查更新完成：当前已是最新版本（v{current_ver}）")
+            self._sync_update_ui()
+
+    def open_available_update_release(self):
+        if self._available_update is None:
+            return
+        QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
+
+    def _sync_update_ui(self):
+        info = self._available_update
+        show_home_btn = info is not None and not self._update_banner_dismissed
+        home_btn = getattr(self, "btn_home_update", None)
+        if home_btn is not None:
+            home_btn.setVisible(show_home_btn)
+            if info is not None:
+                home_btn.setText(f"发现新版本 v{info.version}")
+                tooltip = f"点击前往 GitHub Releases 页面查看 v{info.version}"
+                if info.notes:
+                    tooltip = f"{tooltip}\n\n{info.notes}"
+                home_btn.setToolTip(tooltip)
+        view_btn = getattr(self, "btn_view_update", None)
+        if view_btn is not None:
+            view_btn.setVisible(info is not None)
+        skip_btn = getattr(self, "btn_skip_update", None)
+        if skip_btn is not None:
+            skip_btn.setVisible(info is not None)
+
+    def _open_update_from_tray(self):
+        self.show_and_raise()
+        self.show_update_details_dialog()
+
+    def show_update_details_dialog(self):
+        info = self._available_update
+        if info is None:
+            return
+        notes = info.notes or "暂无详细更新说明，请前往 GitHub Releases 页面查看。"
+        content = f"当前版本：{get_app_version()}\n最新版本：v{info.version}\n\n更新内容：\n{notes}"
+        box = MessageBox(f"发现新版本 v{info.version}", content, self)
+        try:
+            box.yesButton.setText("前往下载页")
+            box.cancelButton.setText("稍后再说")
+            skip_btn = PushButton("跳过此版本", box.buttonGroup)
+            skip_clicked = {"value": False}
+
+            def on_skip():
+                skip_clicked["value"] = True
+                box.reject()
+
+            skip_btn.clicked.connect(on_skip)
+            box.buttonLayout.insertWidget(1, skip_btn)
+            accepted = bool(box.exec())
+        finally:
+            _safe_delete_later(box)
+        if skip_clicked["value"]:
+            self.skip_available_update()
+        elif accepted:
+            QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
+
+    def skip_available_update(self):
+        info = self._available_update
+        if info is None:
+            return
+        version = info.version
+        update_settings({"skipped_update_version": version})
+        self._available_update = None
+        self._update_banner_dismissed = True
+        lbl = getattr(self, "update_status_label", None)
+        if lbl is not None:
+            lbl.setText(f"已跳过版本 v{version}。")
+        self.log(f"已跳过新版本提醒：v{version}")
+        self._sync_update_ui()
+
+    def dismiss_update_banner(self):
+        self._update_banner_dismissed = True
+        self._sync_update_ui()
 
 
     # ===== Pages Creators =====

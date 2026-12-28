@@ -45,6 +45,8 @@ jobs:
       contents: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -53,6 +55,17 @@ jobs:
 
       - name: Install dependencies
         run: python -m pip install -r requirements-build.txt
+
+      - name: Inject app version
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          Set-Content -Path "mimonitor_toolbox\_version.py" -Value "APP_VERSION = `"$version`"`n" -Encoding utf8
+
+      - name: Generate update manifest
+        shell: pwsh
+        run: |
+          python scripts/generate_update_manifest.py --tag "${{ github.ref_name }}" --output dist-update/update.json
 
       - name: Build exe (onefile)
         run: >-
@@ -113,4 +126,5 @@ jobs:
             dist-nuitka/MonitorToolbox.exe
             MonitorToolbox-portable.zip
             dist-installer/MonitorToolbox-Setup.exe
+            dist-update/update.json
           generate_release_notes: true

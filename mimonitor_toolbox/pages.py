@@ -4,8 +4,8 @@
 页面刷新槽函数。这里仅创建控件、布局和信号连接，不拥有设备生命周期。
 """
 
-from PyQt6.QtCore import QSize, QTime, Qt, QTimer
-from PyQt6.QtGui import QColor, QFontMetrics
+from PyQt6.QtCore import QSize, QTime, QUrl, Qt, QTimer
+from PyQt6.QtGui import QColor, QDesktopServices, QFontMetrics
 from PyQt6.QtWidgets import (
     QFrame,
     QGraphicsOpacityEffect,
@@ -66,6 +66,7 @@ from .presets import (
     setting_option_group,
     unique_name,
 )
+from .updater import RELEASES_PAGE_URL, get_app_version, parse_semver
 from .windows import list_windows_displays
 from .widgets import (
     TRAY_ROW_HEIGHT,
@@ -189,12 +190,21 @@ class PagesMixin:
         layout.setSpacing(20)
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
+        title_row = QHBoxLayout()
+        title_row.setSpacing(12)
         title = TitleLabel("红米 G Pro 27U Toolbox", container)
         title_font = title.font()
         title_font.setPixelSize(28)
         title_font.setBold(True)
         title.setFont(title_font)
-        layout.addWidget(title)
+        title_row.addWidget(title, 0, Qt.AlignmentFlag.AlignVCenter)
+
+        self.btn_home_update = PrimaryPushButton(FIF.UPDATE, "发现新版本", container)
+        self.btn_home_update.setVisible(False)
+        self.btn_home_update.clicked.connect(lambda: self.open_available_update_release())
+        title_row.addWidget(self.btn_home_update, 0, Qt.AlignmentFlag.AlignVCenter)
+        title_row.addStretch(1)
+        layout.addLayout(title_row)
 
         subtitle = BodyLabel("通过无线 ADB 连接并调优您的 MiniLED 旗舰显示器", container)
         sub_font = subtitle.font()
@@ -2216,6 +2226,54 @@ class PagesMixin:
         grid.addWidget(card4, 3, 0, 1, 2)
 
         layout.addLayout(grid)
+
+        # 软件更新与关于
+        update_card = SimpleCardWidget(container)
+        uc_lay = QVBoxLayout(update_card)
+        uc_lay.setContentsMargins(20, 18, 20, 18)
+        uc_lay.setSpacing(10)
+        self._add_icon_title(uc_lay, FIF.UPDATE, "软件更新与关于", update_card)
+
+        app_ver = get_app_version()
+        ver_display = f"v{app_ver}" if parse_semver(app_ver) is not None else f"开发版本 ({app_ver})"
+        self.lbl_app_version = BodyLabel(f"当前版本：{ver_display}", update_card)
+        uc_lay.addWidget(self.lbl_app_version)
+
+        self.chk_auto_check_updates = CheckBox("启动时自动检查更新（每天最多一次）", update_card)
+        self.chk_auto_check_updates.setChecked(bool(load_settings().get("auto_check_updates", True)))
+        self.chk_auto_check_updates.stateChanged.connect(
+            lambda state: update_settings({"auto_check_updates": bool(state)})
+        )
+        uc_lay.addWidget(self.chk_auto_check_updates)
+
+        self.update_status_label = CaptionLabel("检查 Windows 端是否有新的正式版本发布。", update_card)
+        self.update_status_label.setWordWrap(True)
+        uc_lay.addWidget(self.update_status_label)
+
+        update_btn_row = QHBoxLayout()
+        update_btn_row.setSpacing(10)
+        self.btn_check_updates = PushButton(FIF.SYNC, "检查更新", update_card)
+        self.btn_check_updates.clicked.connect(lambda: self.check_for_updates(manual=True))
+        update_btn_row.addWidget(self.btn_check_updates)
+
+        self.btn_view_update = PrimaryPushButton("查看更新内容", update_card)
+        self.btn_view_update.setVisible(False)
+        self.btn_view_update.clicked.connect(lambda: self.show_update_details_dialog())
+        update_btn_row.addWidget(self.btn_view_update)
+
+        self.btn_skip_update = PushButton("跳过此版本", update_card)
+        self.btn_skip_update.setVisible(False)
+        self.btn_skip_update.clicked.connect(lambda: self.skip_available_update())
+        update_btn_row.addWidget(self.btn_skip_update)
+
+        self.btn_open_releases = PushButton("打开 Releases 页面", update_card)
+        self.btn_open_releases.clicked.connect(
+            lambda: QDesktopServices.openUrl(QUrl(RELEASES_PAGE_URL))
+        )
+        update_btn_row.addWidget(self.btn_open_releases)
+        update_btn_row.addStretch()
+        uc_lay.addLayout(update_btn_row)
+        layout.addWidget(update_card)
 
         github_link = BodyLabel(container)
         github_link.setText('仓库地址：<a href="https://github.com/YiHoooong/Mimonitor_Toolbox" style="color: #734EFF;">https://github.com/YiHoooong/Mimonitor_Toolbox</a>')
