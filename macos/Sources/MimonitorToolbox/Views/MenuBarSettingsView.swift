@@ -72,6 +72,10 @@ struct MenuBarSettingsView: View {
                 Text("提示：选项型条目在菜单里是打勾列表；数值型（背光、对比度等）给「增大 / 减小」两项 —— 菜单栏空间有限，不把 1~100 全铺开。")
                     .font(.caption)
                     .foregroundColor(.secondary)
+
+                Text("滚轮调光：鼠标停在菜单栏的显示器图标上滚动滚轮，向上调亮、向下调暗，每格 5%；松手约 0.8 秒后提交并显示倒计时。图标收进折叠区时不生效，请先在菜单栏留出位置。")
+                    .font(.caption)
+                    .foregroundColor(.secondary)
             }
             .padding(30)
         }

@@ -161,6 +161,7 @@ final class AppState: ObservableObject {
     @Published var multiDevicePool = MultiDeviceSessionPool()
     var sessionClients: [String: AdbClient] = [:]
     let hotkeyManager = HotkeyManager()
+    private var menuBarWheelMonitor: MenuBarWheelMonitor?
     var connectionIntent = ConnectionIntent()
     private var pageRefreshIntent = PageRefreshIntent()
     private let connectionQueue = DispatchQueue(label: "com.mimonitor.toolbox.connection")
@@ -503,6 +504,10 @@ final class AppState: ObservableObject {
         startObservingDisplayLifecycle()
         applyHotkeys()
         hotkeyManager.start()
+        menuBarWheelMonitor = MenuBarWheelMonitor { [weak self] steps in
+            self?.adjustBacklightByWheel(steps: steps)
+        }
+        menuBarWheelMonitor?.start()
         logMediaKeyEnvironment("startup")
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { [weak self] in
             self?.logMediaKeyEnvironment("startup-delayed")
@@ -740,6 +745,7 @@ final class AppState: ObservableObject {
         }
         adb.killServer()
         hotkeyManager.stop()
+        menuBarWheelMonitor?.stop()
     }
 
     deinit {
@@ -757,6 +763,7 @@ final class AppState: ObservableObject {
             NotificationCenter.default.removeObserver(observer)
             NSWorkspace.shared.notificationCenter.removeObserver(observer)
         }
+        menuBarWheelMonitor?.stop()
         hotkeyManager.stop()
     }
 
@@ -4266,6 +4273,17 @@ final class AppState: ObservableObject {
         let delta = direction == "decrease" ? -step : step
         applyAdjustment(param: param, delta: delta, absolute: nil)
     }
+
+    /// 菜单栏图标滚轮：每格按 5% 调整背光，复用快捷键的延迟提交、预览对齐和 HUD 倒计时。
+    func adjustBacklightByWheel(steps: Int) {
+        guard steps != 0 else { return }
+        let direction = steps > 0 ? "increase" : "decrease"
+        for _ in 0..<abs(steps) {
+            adjustHotkey(param: "backlight", direction: direction, step: Self.backlightWheelStep)
+        }
+    }
+
+    private static let backlightWheelStep = 5
 
     // MARK: - 亮度调节键（立即反馈 + 停手后一次下发）
 
