@@ -8,7 +8,7 @@ wireless ADB enabled on TCP port 5555 after reboot, standby, and wake cycles.
 Source project:
 
 ```text
-/home/hq/mitv/adb_guardian
+tools/adb_guardian/
 ```
 
 Bundled APK:
@@ -20,13 +20,21 @@ adbguardian-signed.apk
 Bundled version:
 
 ```text
-versionCode 7 / versionName 3.4
+versionCode 8 / versionName 3.5
 ```
 
 Notes:
 
+- `adb_wifi_enabled` is no longer written or checked by the guardian (fixes
+  HyperOS 3 / Android 14 `WifiDebuggingActivity` popup loops and HDMI flicker
+  when using classic TCP 5555 ADB, see Issue #48).
+- Includes `WifiWatchdog` (Issue #49) to recover from stale Wi-Fi data paths
+  after long standby wake cycles (e.g. MT7961BU on REDMI G Pro 32U): probes the
+  local gateway via ICMP, TCP `{80, 443, 53}`, and `ping`, verifies
+  `wlan0` `rx_packets` progress to avoid false positives, and cycles Wi-Fi via
+  `TvService` + dynamically reflected `IWifiManager` Binder transaction codes
+  with 3/5/10 minute cooldown backoff.
 - ADB repair checks no longer restart `adbd` on a timer. The guardian only restarts
-  `adbd` when it is not running or the service TCP port is wrong. `adb_wifi_enabled`
-  drift (firmware-managed, flaps on 5GHz) never triggers a restart.
+  `adbd` when it is not running or the service TCP port is wrong.
 - Generic accessibility events do not trigger ADB repair checks, so Android's ADB
   authorization dialog is not interrupted by the guardian.

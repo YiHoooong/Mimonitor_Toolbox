@@ -1548,6 +1548,33 @@ class GuardianHealthTests(unittest.TestCase):
         self.assertIn("adbd 未运行", host.guardian_status_label.text)
         self.assertIn("保活应用被系统停止", host.guardian_status_label.text)
 
+    def test_guardian_install_enables_ipreach_disconnect(self):
+        shells = []
+
+        class FakeAdb:
+            ip = "192.168.1.9"
+
+            def shell(self, cmd, timeout=None):
+                shells.append(cmd)
+                return ""
+
+        class Host(device_features.DeviceFeaturesMixin):
+            adb = FakeAdb()
+
+            def _enable_guardian_accessibility(self):
+                pass
+
+            def _start_guardian_commands(self):
+                pass
+
+        with mock.patch.object(device_features, "adb_run", return_value="Success"):
+            Host()._guardian_install_and_configure("guardian.apk")
+
+        self.assertTrue(
+            any("cmd wifi set-ipreach-disconnect enabled" in cmd for cmd in shells),
+            f"Expected ipreach-disconnect command in {shells}",
+        )
+
 
 class SoundOutputDevicePipelineTests(unittest.TestCase):
     """声音输出在 sourcePage 键表、预设快照采集及轮询应用中的行为。"""

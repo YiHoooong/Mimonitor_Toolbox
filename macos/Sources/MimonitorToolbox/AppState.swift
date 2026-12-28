@@ -3065,6 +3065,7 @@ final class AppState: ObservableObject {
             if r.contains("Success") {
                 self.adb.shell("pm grant \(Guardian.package) android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true")
                 self.adb.shell("cmd deviceidle whitelist +\(Guardian.package) 2>/dev/null || true")
+                self.adb.shell("cmd wifi set-ipreach-disconnect enabled 2>/dev/null || true")
                 self.enableGuardianAccessibility()
                 self.startGuardianCommands()
                 Thread.sleep(forTimeInterval: 3)
@@ -3134,6 +3135,7 @@ final class AppState: ObservableObject {
             if r.contains("Success") {
                 self.adb.shell("pm grant \(Guardian.package) android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true")
                 self.adb.shell("cmd deviceidle whitelist +\(Guardian.package) 2>/dev/null || true")
+                self.adb.shell("cmd wifi set-ipreach-disconnect enabled 2>/dev/null || true")
                 self.enableGuardianAccessibility()
                 self.startGuardianCommands()
                 Thread.sleep(forTimeInterval: 3)

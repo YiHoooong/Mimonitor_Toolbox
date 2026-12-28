@@ -1714,6 +1714,7 @@ class DeviceFeaturesMixin:
             raise RuntimeError(r or "adb install 没有返回成功")
         self.adb.shell(f"pm grant {GUARDIAN_PACKAGE} android.permission.WRITE_SECURE_SETTINGS 2>/dev/null || true")
         self.adb.shell(f"cmd deviceidle whitelist +{GUARDIAN_PACKAGE} 2>/dev/null || true")
+        self.adb.shell("cmd wifi set-ipreach-disconnect enabled 2>/dev/null || true")
         self._enable_guardian_accessibility()
         self._start_guardian_commands()
 
