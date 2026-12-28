@@ -17,6 +17,7 @@ class ModuleBoundaryTests(unittest.TestCase):
             "presets",
             "pages",
             "display_features",
+            "tray_wheel",
             "device_features",
             "main_window",
             "app",

@@ -1456,6 +1456,29 @@ class StateMachineTests(unittest.TestCase):
         app.App.on_tray_activated(FakeApp(), QSystemTrayIcon.ActivationReason.Trigger)
         self.assertEqual(calls, ["show"])
 
+    def test_tray_wheel_steps_adjust_backlight_through_hotkey_path(self):
+        fake = SimpleNamespace(trigger_adjust_hotkey=mock.Mock())
+        expected_step = int(core.ADJUSTABLE_HOTKEY_PARAMS["backlight"]["step"])
+
+        app.App._on_tray_wheel(fake, 2)
+        fake.trigger_adjust_hotkey.assert_called_once_with({
+            "param": "backlight",
+            "direction": "increase",
+            "step": expected_step * 2,
+        })
+
+        fake.trigger_adjust_hotkey.reset_mock()
+        app.App._on_tray_wheel(fake, -1)
+        fake.trigger_adjust_hotkey.assert_called_once_with({
+            "param": "backlight",
+            "direction": "decrease",
+            "step": expected_step,
+        })
+
+        fake.trigger_adjust_hotkey.reset_mock()
+        app.App._on_tray_wheel(fake, 0)
+        fake.trigger_adjust_hotkey.assert_not_called()
+
     def test_restore_checks_adb_when_connected(self):
         calls = []
 
@@ -1620,6 +1643,7 @@ class ColdStartTests(unittest.TestCase):
 
         timer = mock.Mock()
         tray_menu = mock.Mock()
+        tray_wheel_hook = mock.Mock()
         osd = mock.Mock()
         fake_log = io.StringIO()
         fake_host = SimpleNamespace(
@@ -1629,6 +1653,7 @@ class ColdStartTests(unittest.TestCase):
             _cancel_resume_reconnect=lambda: None,
             _cancel_scan=lambda _reason: None,
             unregister_all_hotkeys=lambda: None,
+            tray_wheel_hook=tray_wheel_hook,
             _slider_debounce_timers={"b": timer},
             _tray_menu=tray_menu,
             osd=osd,
@@ -1648,6 +1673,7 @@ class ColdStartTests(unittest.TestCase):
             timer.stop.assert_called_once()
             tray_menu.close.assert_called_once()
             tray_menu.deleteLater.assert_called_once()
+            tray_wheel_hook.uninstall.assert_called_once()
             osd.shutdown.assert_called_once()
             self.assertTrue(fake_log.closed)
         finally:

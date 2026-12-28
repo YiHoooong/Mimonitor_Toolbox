@@ -50,6 +50,7 @@ from .device_features import DeviceFeaturesMixin
 from .display_features import DisplayFeaturesMixin
 from .pages import PagesMixin
 from .presets import BASELINE_PRESET_ID, tray_presets_for_menu
+from .tray_wheel import TrayWheelHook
 from .updater import (
     RELEASES_PAGE_URL,
     evaluate_update,
@@ -287,6 +288,27 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         # Context，也无法在每次弹出前重建菜单（打勾需要反映最新值）。
         self.tray_icon.activated.connect(self.on_tray_activated)
         self.tray_icon.show()
+        # 图标收进折叠区且面板关闭时，Windows 返回的是折叠箭头的位置；系统没有公开的
+        # 可见性查询，此时滚在箭头上也会命中。展开面板后 geometry 指向图标本身。
+        self.tray_wheel_hook = TrayWheelHook(
+            self.tray_icon.geometry,
+            self._on_tray_wheel,
+            point_provider=QCursor.pos,
+        )
+        if not self.tray_wheel_hook.install() and sys.platform == "win32":
+            self.log_signal.emit("托盘滚轮调光不可用：无法安装鼠标滚轮钩子")
+
+    def _on_tray_wheel(self, steps):
+        """托盘图标上滚动滚轮：按可调背光的步进提交一次调节。"""
+        steps = int(steps or 0)
+        if not steps:
+            return
+        step = abs(steps) * int(ADJUSTABLE_HOTKEY_PARAMS["backlight"].get("step", 5))
+        self.trigger_adjust_hotkey({
+            "param": "backlight",
+            "direction": "increase" if steps > 0 else "decrease",
+            "step": step,
+        })
 
     def _tray_item_ids(self):
         ids = load_settings().get("tray_items", [])
@@ -713,6 +735,12 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         session_ending = getattr(self, "_windows_session_ending", False)
         try:
             self.unregister_all_hotkeys()
+        except Exception:
+            pass
+        try:
+            tray_wheel_hook = getattr(self, "tray_wheel_hook", None)
+            if tray_wheel_hook is not None:
+                tray_wheel_hook.uninstall()
         except Exception:
             pass
         try:
