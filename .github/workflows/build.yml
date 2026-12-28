@@ -4,14 +4,39 @@ on:
   push:
     branches:
       - master
+    # Path filters are NOT evaluated for tag pushes in GitHub Actions,
+    # so v* tags below always trigger the full release build.
+    paths:
+      - 'monitor_controller.py'
+      - 'mimonitor_toolbox/**'
+      - 'tests/**'
+      - 'assets/**'
+      - 'installer/**'
+      - 'scripts/**'
+      - 'requirements*.txt'
+      - '.github/workflows/build.yml'
     tags:
       - 'v*'
   pull_request:
     branches:
       - master
+    paths:
+      - 'monitor_controller.py'
+      - 'mimonitor_toolbox/**'
+      - 'tests/**'
+      - 'assets/**'
+      - 'installer/**'
+      - 'scripts/**'
+      - 'requirements*.txt'
+      - '.github/workflows/build.yml'
+  workflow_dispatch:
 
 permissions:
   contents: read
+
+concurrency:
+  group: windows-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
   test:
@@ -23,6 +48,8 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements-build.txt
 
       - name: Install dependencies
         run: python -m pip install -r requirements-build.txt
@@ -30,28 +57,35 @@ jobs:
       - name: Validate source
         shell: pwsh
         run: |
-          python -m compileall -q monitor_controller.py mimonitor_toolbox
+          python -m compileall -q monitor_controller.py mimonitor_toolbox scripts/generate_update_manifest.py
 
       - name: Run tests
         env:
           QT_QPA_PLATFORM: offscreen
         run: python -m unittest discover -s tests -v
 
-  build:
+  build-onefile:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: test
     runs-on: windows-latest
-    permissions:
-      contents: write
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
           python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements-build.txt
+
+      - name: Cache Nuitka
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Nuitka/Nuitka/Cache
+          key: nuitka-onefile-win-py312-${{ hashFiles('requirements-build.txt') }}-${{ github.sha }}
+          restore-keys: |
+            nuitka-onefile-win-py312-${{ hashFiles('requirements-build.txt') }}-
+            nuitka-onefile-win-py312-
 
       - name: Install dependencies
         run: python -m pip install -r requirements-build.txt
@@ -61,11 +95,6 @@ jobs:
         run: |
           $version = "${{ github.ref_name }}" -replace '^v', ''
           Set-Content -Path "mimonitor_toolbox\_version.py" -Value "APP_VERSION = `"$version`"`n" -Encoding utf8
-
-      - name: Generate update manifest
-        shell: pwsh
-        run: |
-          python scripts/generate_update_manifest.py --tag "${{ github.ref_name }}" --output dist-update/update.json
 
       - name: Build exe (onefile)
         run: >-
@@ -84,6 +113,46 @@ jobs:
           --output-dir=dist-nuitka
           --assume-yes-for-downloads
           monitor_controller.py
+
+      - name: Upload onefile artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-onefile
+          path: dist-nuitka/MonitorToolbox.exe
+          if-no-files-found: error
+          retention-days: 7
+
+  build-standalone:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+          cache: 'pip'
+          cache-dependency-path: requirements-build.txt
+
+      - name: Cache Nuitka
+        uses: actions/cache@v4
+        with:
+          path: ~/AppData/Local/Nuitka/Nuitka/Cache
+          key: nuitka-standalone-win-py312-${{ hashFiles('requirements-build.txt') }}-${{ github.sha }}
+          restore-keys: |
+            nuitka-standalone-win-py312-${{ hashFiles('requirements-build.txt') }}-
+            nuitka-standalone-win-py312-
+
+      - name: Install dependencies
+        run: python -m pip install -r requirements-build.txt
+
+      - name: Inject app version
+        shell: pwsh
+        run: |
+          $version = "${{ github.ref_name }}" -replace '^v', ''
+          Set-Content -Path "mimonitor_toolbox\_version.py" -Value "APP_VERSION = `"$version`"`n" -Encoding utf8
 
       - name: Build standalone
         run: >-
@@ -119,12 +188,61 @@ jobs:
           $version = "${{ github.ref_name }}" -replace '^v', ''
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DMyAppVersion=$version" "installer\MonitorToolbox.iss"
 
+      - name: Stage standalone artifacts
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-release | Out-Null
+          Copy-Item -Force MonitorToolbox-portable.zip dist-release\MonitorToolbox-portable.zip
+          Copy-Item -Force dist-installer\MonitorToolbox-Setup.exe dist-release\MonitorToolbox-Setup.exe
+
+      - name: Upload standalone artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: win-standalone
+          path: dist-release/*
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [build-onefile, build-standalone]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-onefile
+          path: release-assets
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: win-standalone
+          path: release-assets
+
+      - name: Generate update manifest
+        run: |
+          python3 scripts/generate_update_manifest.py --tag "${GITHUB_REF_NAME}" --output release-assets/update.json
+
+      - name: Verify release artifacts
+        run: |
+          set -euo pipefail
+          test -f release-assets/MonitorToolbox.exe
+          test -f release-assets/MonitorToolbox-portable.zip
+          test -f release-assets/MonitorToolbox-Setup.exe
+          test -f release-assets/update.json
+          ls -lh release-assets
+
       - name: Create Release
         uses: softprops/action-gh-release@v2
         with:
           files: |
-            dist-nuitka/MonitorToolbox.exe
-            MonitorToolbox-portable.zip
-            dist-installer/MonitorToolbox-Setup.exe
-            dist-update/update.json
+            release-assets/MonitorToolbox.exe
+            release-assets/MonitorToolbox-portable.zip
+            release-assets/MonitorToolbox-Setup.exe
+            release-assets/update.json
           generate_release_notes: true
