@@ -40,7 +40,8 @@ class TrayTestBase(unittest.TestCase):
         # 并 adb connect，那些进程会漏进 test_runtime 的进程计数里。
         with mock.patch.object(App, "register_global_hotkeys"), \
                 mock.patch.object(App, "setup_tray"), \
-                mock.patch.object(App, "_auto_connect_on_startup"):
+                mock.patch.object(App, "_auto_connect_on_startup"), \
+                mock.patch.object(App, "_maybe_auto_check_updates"):
             return App()
 
     def _tray_page_app(self):

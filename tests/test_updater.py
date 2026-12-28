@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -8,6 +9,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 from PyQt6.QtCore import QUrl
 from PyQt6.QtWidgets import QApplication
+from qfluentwidgets import qconfig
 
 from mimonitor_toolbox import updater
 from mimonitor_toolbox.main_window import App
@@ -113,17 +115,56 @@ class TestUpdaterWindowIntegration(unittest.TestCase):
         cls._qapp = QApplication.instance() or QApplication([])
 
     def _make_window(self, app_version="0.0.0-dev"):
+        tmp_dir = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp_dir.cleanup)
+        settings_path = os.path.join(tmp_dir.name, "settings.json")
         settings = {"auto_check_updates": True, "last_update_check_ts": 0, "skipped_update_version": ""}
-        with patch("mimonitor_toolbox.main_window.load_settings", side_effect=lambda: dict(settings)), \
+        with patch("mimonitor_toolbox.core.get_settings_path", return_value=settings_path), \
+             patch("mimonitor_toolbox.main_window.load_settings", side_effect=lambda: dict(settings)), \
              patch("mimonitor_toolbox.pages.load_settings", side_effect=lambda: dict(settings)), \
              patch("mimonitor_toolbox.main_window.get_app_version", return_value=app_version), \
              patch("mimonitor_toolbox.pages.get_app_version", return_value=app_version), \
+             patch.object(App, "register_global_hotkeys"), \
+             patch.object(App, "setup_tray"), \
+             patch.object(App, "_auto_connect_on_startup"), \
+             patch.object(App, "_maybe_auto_check_updates"), \
              patch("mimonitor_toolbox.main_window.QTimer.singleShot"):
             win = App()
-        return win, settings
+        return win, settings, settings_path
+
+    def _close_window(self, win):
+        win._cleanup_done = True
+        try:
+            qconfig.themeChangedFinished.disconnect(win._refresh_theme_sensitive_widgets)
+        except Exception:
+            pass
+        try:
+            style_hints = getattr(win, "_style_hints_ref", None)
+            if style_hints is not None and hasattr(style_hints, "colorSchemeChanged"):
+                style_hints.colorSchemeChanged.disconnect(win._on_system_theme_event)
+        except Exception:
+            pass
+        for name in (
+            "adb_keepalive_timer",
+            "adb_server_monitor_timer",
+            "hdr_memory_timer",
+            "_hdr_mode_follow_timer",
+            "_hdr_preset_slot_timer",
+            "_auto_task_timer",
+            "_preset_sync_timer",
+            "_daemon_watch_debounce_timer",
+        ):
+            timer = getattr(win, name, None)
+            if timer is not None:
+                timer.stop()
+        for timer in getattr(win, "_slider_debounce_timers", {}).values():
+            timer.stop()
+        win.hide()
+        win.deleteLater()
+        self._qapp.processEvents()
 
     def test_update_home_button_title_tray_skip_and_dismiss(self):
-        win, store = self._make_window(app_version="3.2.1")
+        win, store, settings_path = self._make_window(app_version="3.2.1")
         try:
             def save_settings(patch_dict):
                 store.update(patch_dict)
@@ -133,7 +174,8 @@ class TestUpdaterWindowIntegration(unittest.TestCase):
             self.assertTrue(win.btn_home_update.isHidden())
 
             info = updater.parse_update_manifest(_manifest_bytes("3.2.4", "3.2.4", "- new feature"))
-            with patch("mimonitor_toolbox.main_window.load_settings", side_effect=lambda: dict(store)), \
+            with patch("mimonitor_toolbox.core.get_settings_path", return_value=settings_path), \
+                 patch("mimonitor_toolbox.main_window.load_settings", side_effect=lambda: dict(store)), \
                  patch("mimonitor_toolbox.main_window.update_settings", side_effect=save_settings), \
                  patch("mimonitor_toolbox.main_window.get_app_version", return_value="3.2.1"), \
                  patch("mimonitor_toolbox.main_window.QTimer.singleShot"), \
@@ -173,9 +215,7 @@ class TestUpdaterWindowIntegration(unittest.TestCase):
                 win._on_update_check_finished(True, None, "timeout")
                 self.assertIn("检查更新失败", win.update_status_label.text())
         finally:
-            win.cleanup_before_exit()
-            win.close()
-            win.deleteLater()
+            self._close_window(win)
 
 
 if __name__ == "__main__":
