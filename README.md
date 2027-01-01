@@ -201,4 +201,11 @@ python -m pip install -r requirements-build.txt
 - PyQt-Fluent-Widgets（版本见 `requirements-build.txt`）
 - ADB（打包进 exe，无需额外安装）
 
+## 开源协议
+
+本项目基于 [GNU General Public License v3.0 (GPL-3.0)](LICENSE) 开源。
+
+- Windows 端界面依赖 PyQt6 / PyQt6-Fluent-Widgets（GPL-3.0）
+- 内嵌的 Android Platform-Tools（`adb`）遵循 Apache-2.0（与 GPL-3.0 兼容）
+
 ## 感谢认可！🙌
