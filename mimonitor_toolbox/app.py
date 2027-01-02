@@ -12,6 +12,7 @@ from PyQt6.QtWidgets import QApplication
 
 from .core import cleanup_stale_extract_dirs, get_app_data_dir, load_settings
 from .main_window import App
+from .program320_core import RULE_ID, normalize_config
 from .widgets import apply_theme_mode
 
 
@@ -62,7 +63,7 @@ def _handle_single_instance_socket(client_socket, window):
             pass
         client_socket.deleteLater()
 
-    def _consume():
+    def _consume(final=False):
         if finished:
             return
         available = client_socket.bytesAvailable()
@@ -77,12 +78,20 @@ def _handle_single_instance_socket(client_socket, window):
         if message == "show":
             window.show_and_raise()
             _finish()
+        elif chunks.startswith(b'play320:') and (final or chunks.endswith(b'\n')):
+            # 等到换行或断开再解析，避免把分片的 ID 前缀当成另一条规则。
+            rule_id = bytes(chunks[8:]).removesuffix(b'\n').decode('ascii', errors='replace')
+            controller = getattr(window, '_program320_controller', None)
+            if controller and RULE_ID.fullmatch(rule_id):
+                if controller.run_pre_switch_launch(rule_id) is False:
+                    window.show_and_raise()
+            _finish()
         elif len(chunks) >= _SINGLE_INSTANCE_MAX_BYTES:
             _finish()
 
     def _on_disconnected():
-        if not finished and client_socket.bytesAvailable() > 0:
-            _consume()
+        if not finished:
+            _consume(final=True)
         _finish()
 
     timeout_timer = QTimer(client_socket)
@@ -110,10 +119,24 @@ def main() -> int:
     threading.Thread(target=cleanup_stale_extract_dirs, daemon=True).start()
     application = QApplication(sys.argv)
 
+    rule_id = None
+    if '--play320' in sys.argv:
+        index = sys.argv.index('--play320') + 1
+        if index >= len(sys.argv) or not RULE_ID.fullmatch(sys.argv[index]):
+            return 2
+        rule_id = sys.argv[index]
+    if '--launch-target' in sys.argv:
+        # 兼容附带原快捷方式的启动命令。只允许确认已保存的目标，不接受外部覆盖。
+        index = sys.argv.index('--launch-target') + 1
+        rules = normalize_config(load_settings().get('program_320'))['rules']
+        if index >= len(sys.argv) or not any(
+            r['id'] == rule_id and r['launch_target'] and r['launch_target'] == sys.argv[index] for r in rules
+        ):
+            return 2
     check_socket = QLocalSocket()
     check_socket.connectToServer(SERVER_NAME)
     if check_socket.waitForConnected(500):
-        check_socket.write(b"show")
+        check_socket.write(f'play320:{rule_id}\n'.encode('ascii') if rule_id else b'show')
         check_socket.waitForBytesWritten(500)
         check_socket.close()
         return 0
@@ -131,7 +154,10 @@ def main() -> int:
         lambda: _accept_single_instance_connections(local_server, window)
     )
 
-    if "--minimized" not in sys.argv:
+    if rule_id and hasattr(window, '_program320_controller'):
+        if window._program320_controller.run_pre_switch_launch(rule_id) is False:
+            window.show_and_raise()
+    elif "--minimized" not in sys.argv:
         window.show()
     return application.exec()
 

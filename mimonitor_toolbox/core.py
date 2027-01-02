@@ -11,6 +11,8 @@ import threading
 import time
 from dataclasses import dataclass
 
+from .program320_core import normalize_config
+
 _settings_lock = threading.RLock()
 _logger = logging.getLogger(__name__)
 _verbose_log_cache = None
@@ -219,6 +221,7 @@ def _load_settings_unlocked(strict=False):
         # snapshot 随任务自身存，不与 preset_snapshot 共用 —— 时间段内用户可能
         # 手动套用别的预设，共用槽位会让时间段结束时的还原回到错误的状态。
         "auto_tasks": [],
+        "program_320": normalize_config(),
         # 「无预设」下那份值：从无预设切到某个预设时存下来，点无预设的应用就还原它。
         # None 表示当前没在用任何预设（= 无预设），此时画面页的改动不落进任何预设。
         "preset_snapshot": None,
@@ -269,6 +272,7 @@ def _load_settings_unlocked(strict=False):
     merged["presets"] = _as_list_of_dicts(merged.get("presets"))
     merged["tray_presets"] = normalize_tray_preset_ids(merged.get("tray_presets"), merged["presets"])
     merged["auto_tasks"] = _as_list_of_dicts(merged.get("auto_tasks"))
+    merged["program_320"] = normalize_config(merged.get("program_320"))
     snapshot = merged.get("preset_snapshot")
     merged["preset_snapshot"] = snapshot if isinstance(snapshot, dict) else None
     active = merged.get("active_preset_id")

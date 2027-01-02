@@ -955,6 +955,9 @@ class CountdownBar(QWidget):
 
 
 class OsdHud(QWidget):
+    # 给投影留透明边距，卡片本身的尺寸和屏幕位置保持不变。
+    SHADOW_X, SHADOW_TOP, SHADOW_BOTTOM = 24, 20, 28
+
     def __init__(self, parent=None):
         super().__init__(None) # Independent floating window!
         self._hud_size = QSize(360, 112)
@@ -970,20 +973,20 @@ class OsdHud(QWidget):
         # panel.ignoresMouseEvents = true）。OSD 里没有可交互子控件，所以
         # 不会踩到 TrayRowDelegate 注释里那个「连带屏蔽子控件」的坑。
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents, True)
-        self.setFixedSize(self._hud_size)
+        self.setFixedSize(self._hud_size.width() + 2 * self.SHADOW_X,
+                          self._hud_size.height() + self.SHADOW_TOP + self.SHADOW_BOTTOM)
         self._style_dark = None
         
         # Outer container frame
         self.frame = QFrame(self)
-        self.frame.setGeometry(0, 0, self._hud_size.width(), self._hud_size.height())
+        self.frame.setGeometry(QRect(QPoint(self.SHADOW_X, self.SHADOW_TOP), self._hud_size))
         self.frame.setObjectName("OsdFrame")
         # 配色不写死：由 _apply_style() 按当前主题注入（见那里的说明）
         
         # Shadow effect
         shadow = QGraphicsDropShadowEffect(self)
-        shadow.setBlurRadius(25)
-        shadow.setColor(QColor(0, 0, 0, 160))
-        shadow.setOffset(0, 8)
+        shadow.setBlurRadius(16)
+        shadow.setOffset(0, 4)
         self.frame.setGraphicsEffect(shadow)
         
         layout = QVBoxLayout(self.frame)
@@ -1079,7 +1082,7 @@ class OsdHud(QWidget):
                 "title": QColor(255, 255, 255, 160),
                 "value": QColor(self.ACCENT),
                 "track": QColor(255, 255, 255, 40),
-                "shadow": QColor(0, 0, 0, 160),
+                "shadow": QColor(0, 0, 0, 88),
             }
         return {
             "bg": QColor(249, 249, 249, 242),
@@ -1087,7 +1090,7 @@ class OsdHud(QWidget):
             "title": QColor(0, 0, 0, 140),
             "value": QColor(self.ACCENT),
             "track": QColor(0, 0, 0, 30),
-            "shadow": QColor(0, 0, 0, 70),
+            "shadow": QColor(0, 0, 0, 55),
         }
 
     def _apply_style(self):
@@ -1125,7 +1128,7 @@ class OsdHud(QWidget):
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
         area = screen.availableGeometry()
         x = area.x() + (area.width() - self.width()) // 2
-        y = area.y() + area.height() - self.height() - 150  # 距底 150px
+        y = area.y() + area.height() - 150 - self._hud_size.height() - self.SHADOW_TOP
         return x, y
         
     def show_hud(self, title, val, countdown=None):
@@ -1138,7 +1141,6 @@ class OsdHud(QWidget):
         else:
             self.countdown_bar.setVisible(False)
             self.countdown_bar.stop()
-        self.frame.setGeometry(0, 0, self._hud_size.width(), self._hud_size.height())
         
         self._apply_style()
         

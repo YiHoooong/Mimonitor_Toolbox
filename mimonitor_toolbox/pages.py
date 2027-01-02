@@ -4,6 +4,8 @@
 页面刷新槽函数。这里仅创建控件、布局和信号连接，不拥有设备生命周期。
 """
 
+import sys
+
 from PyQt6.QtCore import QSize, QTime, QUrl, Qt, QTimer
 from PyQt6.QtGui import QColor, QDesktopServices, QFontMetrics
 from PyQt6.QtWidgets import (
@@ -51,6 +53,7 @@ from .core import (
     update_settings,
 )
 from .network_scan import enumerate_windows_adapter_addresses
+from .program320_ui import PROGRAM320_HOTKEY_ACTIONS, Program320Card
 from . import presets as _presets_module
 from .presets import (
     BASELINE_PRESET_ID,
@@ -1658,6 +1661,13 @@ class PagesMixin:
         layout.setAlignment(Qt.AlignmentFlag.AlignTop)
 
         layout.addWidget(SubtitleLabel("自动任务", container))
+        if sys.platform == "win32":
+            # 控制器在页面构造之后初始化，再由主窗口 bind；卡片不拥有其生命周期。
+            self._program320_card = Program320Card(container)
+            layout.addWidget(self._program320_card)
+            layout.addWidget(self._program320_card.create_launch_card(container))
+
+        layout.addWidget(SubtitleLabel("时间段任务", container))
         hint = CaptionLabel(
             "在指定时间段内自动套用某个预设，时段结束时还原成进入时段前的设置。"
             "每天重复；多个任务时段重叠时，靠下的那个生效。"
@@ -2046,6 +2056,9 @@ class PagesMixin:
             ("sound_output_cycle", "声音输出 循环切换"),
             ("volume_mute_toggle", "静音 开关切换"),
         ]
+        if sys.platform == "win32":
+            # 与其他动作一样，未出现在配置中时默认为「无」，不抢占用户热键。
+            actions_list.extend(PROGRAM320_HOTKEY_ACTIONS)
         
         def add_hotkey_row(row_layout_parent, label_text, action_name):
             row_layout = QHBoxLayout()

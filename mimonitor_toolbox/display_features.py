@@ -70,6 +70,7 @@ from .presets import (
     split_preset_values,
     unique_name,
 )
+from .program320_core import project_mode_320, strip_mode_320_values
 from .widgets import LoadingSpinner, OverlayResizeFilter, warning_hint_style
 from .windows import (
     query_target_display_refresh_rate,
@@ -430,6 +431,11 @@ class DisplayFeaturesMixin:
         self._stage_adjustable_display_value(entry_id, cfg, target, show_hud=False, min_delay=0.3)
 
     def trigger_hotkey_action(self, action):
+        controller = getattr(self, "_program320_controller", None)
+        if action == "program320_pause_toggle":
+            if controller is not None:
+                controller.toggle_pause()
+            return
         if not getattr(self, "adb_connected", False):
             return
 
@@ -459,6 +465,7 @@ class DisplayFeaturesMixin:
             "color_temp_cycle": catalog["color_temp"],
             "response_time_cycle": catalog["response_time"],
             "memc_cycle": catalog["memc"],
+            "mode_320_toggle": catalog["mode_320"],
             "freesync_toggle": catalog["freesync"],
             "sound_output_cycle": catalog["sound_output"],
         }
@@ -529,6 +536,17 @@ class DisplayFeaturesMixin:
     def _schedule_staged_cycle_hotkey(
         self, action, sk, label_name, next_val, next_name, original_value, exec_fn
     ):
+        manual_token = None
+        if sk == "mode_320":
+            try:
+                manual_token = self._begin_manual_320(next_val == 1)
+            except Exception as exc:
+                self._cancel_cycle_hotkey_action(action)
+                self.log(f"320Hz 手动交接失败，操作已取消：{exc}")
+                return
+            old_pending = self._cycle_hotkey_pending.get(action)
+            if old_pending is not None:
+                self._end_manual_320(old_pending.get("manual_token"))
         self._cycle_hotkey_pending[action] = {
             "sk": sk,
             "label": label_name,
@@ -536,6 +554,7 @@ class DisplayFeaturesMixin:
             "value": next_val,
             "original": original_value,
             "exec": exec_fn,
+            "manual_token": manual_token,
         }
         self._preview_cycle_hotkey_value(sk, next_val)
 
@@ -557,6 +576,25 @@ class DisplayFeaturesMixin:
             return
         timer.setInterval(int(delay * 1000))
         timer.start()
+
+    def _cancel_cycle_hotkey_action(self, action):
+        """取消尚未提交的倒计时，并结束已登记的人工交接。"""
+        timer = self._cycle_hotkey_timers.get(action)
+        if timer is not None:
+            timer.stop()
+        pending = self._cycle_hotkey_pending.pop(action, None)
+        if pending is None:
+            return
+        try:
+            sk = pending["sk"]
+            if sk == "mode_320" and not self._manual_320_token_is_current(pending.get("manual_token")):
+                return
+            self._restore_control_state(
+                sk, pending.get("original"),
+                emit_signal=(sk != "picture_mode"), jni=(sk == "freesync"),
+            )
+        finally:
+            self._end_manual_320(pending.get("manual_token"))
 
     def _preview_cycle_hotkey_value(self, sk, value):
         self.current_vals[sk] = value
@@ -622,23 +660,32 @@ class DisplayFeaturesMixin:
                 sound_label.setText(format_sound_output_label(previous))
 
     def _commit_cycle_hotkey_action(self, action):
+        pending = self._cycle_hotkey_pending.pop(action, None)
+        if pending and pending["sk"] == "mode_320" and not self._manual_320_token_is_current(pending.get("manual_token")):
+            self._end_manual_320(pending.get("manual_token"))
+            return
         if getattr(self, "osd", None):
             self.osd.end_countdown()
-        pending = self._cycle_hotkey_pending.pop(action, None)
         if not pending:
             return
         sk = pending["sk"]
         original = pending.get("original")
         if not getattr(self, "adb_connected", False):
-            self._restore_control_state(
-                sk, original, emit_signal=(sk != "picture_mode"), jni=(sk == "freesync")
-            )
+            try:
+                self._restore_control_state(
+                    sk, original, emit_signal=(sk != "picture_mode"), jni=(sk == "freesync")
+                )
+            finally:
+                self._end_manual_320(pending.get("manual_token"))
             return
         next_val = pending["value"]
         next_name = pending["name"]
         self._control_rollback_values[sk] = original
         try:
-            pending["exec"](next_val, next_name)
+            if sk == "mode_320":
+                self._320(next_val == 1, origin="hotkey", manual_token=pending.get("manual_token"))
+            else:
+                pending["exec"](next_val, next_name)
         except Exception as e:
             self._control_rollback_values.pop(sk, None)
             self._restore_control_state(
@@ -908,7 +955,7 @@ class DisplayFeaturesMixin:
 
     def _apply_picture_values(self, values, label, before_apply=None,
                               on_finished=None, quiet=False, options=None,
-                              is_hdr=None):
+                              is_hdr=None, manual_token=None):
         """把一组画面值按固定顺序写进设备（预设应用与快照恢复共用）。
 
         `before_apply(snapshot)` 非 None 时，表示这是一次"覆盖式"应用：会先在
@@ -950,8 +997,12 @@ class DisplayFeaturesMixin:
 
         def operation():
             with self.adb.transaction():
+                if not self._manual_320_token_is_current(manual_token):
+                    return
                 if before_apply is not None:
                     before_apply(self._read_picture_values())
+                if not self._manual_320_token_is_current(manual_token):
+                    return
                 outcome["result"] = apply_preset(
                     self.adb,
                     values,
@@ -963,7 +1014,9 @@ class DisplayFeaturesMixin:
             self._release_preset_apply_guards(preset_busy_deadline)
             self._hide_preset_switching_overlay()
             result = outcome.get("result")
-            if result is None:
+            if result is None or not self._manual_320_token_is_current(manual_token):
+                if on_finished:
+                    on_finished(None)
                 return
             self.log(f"{label}：{result.summary()}")
             for name, reason in result.skipped:
@@ -1021,7 +1074,7 @@ class DisplayFeaturesMixin:
             if on_finished:
                 on_finished(result)
 
-        def failure(error):
+        def failure(error=""):
             self._release_preset_apply_guards(preset_busy_deadline)
             self._hide_preset_switching_overlay()
             self.log(f"{label} 失败：{error}")
@@ -1145,7 +1198,70 @@ class DisplayFeaturesMixin:
             kwargs["is_hdr"] = is_hdr
         if "options" in kwargs and not accepts_var_kw and params is not None and "options" not in params:
             kwargs.pop("options")
+        if not accepts_var_kw and params is not None and 'manual_token' not in params:
+            kwargs.pop('manual_token', None)
         return fn(*args, **kwargs)
+
+    def _program320_baseline(self):
+        # 设备事务可能先于主线程收到完成信号，此时必须直接读取已落盘的记录。
+        controller = getattr(self, '_program320_controller', None)
+        journal = getattr(controller, 'journal', None)
+        if journal is not None:
+            record = journal.record
+            return int(record['before_raw']) - 2 if record else None
+        return getattr(self, '_pl_before_mode', None)
+
+    def _begin_manual_320(self, on):
+        controller = getattr(self, "_program320_controller", None)
+        if controller is not None:
+            return controller.begin_manual(bool(on))
+        self._mode_320_intent_seq = getattr(self, "_mode_320_intent_seq", 0) + 1
+        return self._mode_320_intent_seq
+
+    def _manual_320_token_is_current(self, token):
+        return token is None or token == getattr(self, "_mode_320_intent_seq", 0)
+
+    def _end_manual_320(self, token):
+        controller = getattr(self, "_program320_controller", None)
+        if controller is not None and token is not None:
+            controller.end_manual(token)
+
+    def _invoke_manual_preset_values(self, values, *args, **kwargs):
+        """只为实际包含 320Hz 目标的人工预设应用登记交接。"""
+        if "mode_320" not in values:
+            return self._invoke_apply_picture_values(values, *args, **kwargs)
+        try:
+            token = self._begin_manual_320(int(values["mode_320"]) == 1)
+        except Exception as exc:
+            self.log(f"320Hz 手动交接失败，操作已取消：{exc}")
+            return
+        ended = False
+
+        def end_manual():
+            nonlocal ended
+            if not ended:
+                ended = True
+                self._end_manual_320(token)
+
+        on_finished = kwargs.get("on_finished")
+
+        def finished(result):
+            try:
+                if on_finished is not None:
+                    on_finished(result)
+            finally:
+                end_manual()
+
+        kwargs["on_finished"] = finished
+        kwargs['manual_token'] = token
+        try:
+            if getattr(self, "_cleanup_done", False) or not self.check_connection():
+                end_manual()
+                return
+            return self._invoke_apply_picture_values(values, *args, **kwargs)
+        except Exception:
+            end_manual()
+            raise
 
     @staticmethod
     def _preset_has_slot_picture(preset, *, is_hdr, options=None):
@@ -1197,9 +1313,16 @@ class DisplayFeaturesMixin:
 
         def remember(snapshot):
             if leaving_baseline:
+                before_mode = self._program320_baseline()
+                if before_mode is not None:
+                    snapshot = project_mode_320(snapshot, True, before_mode)
                 self._store_preset_snapshot(snapshot, name)
             elif pending_sync_preset_id:
                 try:
+                    if self._program320_baseline() is not None:
+                        prev = find_preset(load_settings().get("presets") or [], pending_sync_preset_id)
+                        prev_values = (prev or {}).get("values") or {}
+                        snapshot = project_mode_320(snapshot, "mode_320" in prev_values, prev_values.get("mode_320"))
                     self._flush_pending_preset_sync_with_snapshot(
                         pending_sync_preset_id,
                         snapshot,
@@ -1227,7 +1350,7 @@ class DisplayFeaturesMixin:
             if apply_options is not None and not all(normalize_preset_options(apply_options).values())
             else {}
         )
-        self._invoke_apply_picture_values(
+        self._invoke_manual_preset_values(
             values,
             f"应用预设「{name}」",
             before_apply=remember,
@@ -1285,6 +1408,10 @@ class DisplayFeaturesMixin:
         if pending_sync_preset_id:
             def before_apply(live_snapshot):
                 try:
+                    if self._program320_baseline() is not None:
+                        prev = find_preset(load_settings().get("presets") or [], pending_sync_preset_id)
+                        prev_values = (prev or {}).get("values") or {}
+                        live_snapshot = project_mode_320(live_snapshot, "mode_320" in prev_values, prev_values.get("mode_320"))
                     self._flush_pending_preset_sync_with_snapshot(
                         pending_sync_preset_id,
                         live_snapshot,
@@ -1308,7 +1435,7 @@ class DisplayFeaturesMixin:
         extra = {}
         if not any(is_picture_setting_key(key) for key in restore_values):
             extra["options"] = {**default_preset_options(), "picture": False}
-        self._invoke_apply_picture_values(
+        self._invoke_manual_preset_values(
             restore_values,
             "恢复为「无预设」",
             before_apply=before_apply,
@@ -1482,6 +1609,7 @@ class DisplayFeaturesMixin:
 
         「无预设」时什么都不做 —— 那时改动就是改动本身，没有地方要存。
         """
+        self._pl_edit_seq = getattr(self, "_pl_edit_seq", 0) + 1
         if not self.active_preset_id():
             return
         self._preset_sync_dirty = True
@@ -1497,24 +1625,55 @@ class DisplayFeaturesMixin:
             return
         if getattr(self, "_cleanup_done", False) or not getattr(self, "adb_connected", False):
             return
-        if self._adb_channel_busy():
+        if self._adb_channel_busy() or getattr(self, "_preset_sync_inflight", False):
             timer = getattr(self, "_preset_sync_timer", None)
             if timer is not None:
                 timer.start()
             return
-        captured = {}
+        queued_gen = getattr(self, "_pl_lease_gen", 0)
+        captured = {"edit_seq": getattr(self, "_pl_edit_seq", 0), "preset_id": preset_id}
+        self._preset_sync_inflight = True
 
         def operation():
-            captured["values"] = self._read_picture_values()
+            with self.adb.transaction():
+                captured["sample_gen"] = getattr(self, "_pl_lease_gen", 0)
+                captured["values"] = self._read_picture_values()
+
+        def retry_if_dirty():
+            if getattr(self, "_preset_sync_dirty", False):
+                timer = getattr(self, "_preset_sync_timer", None)
+                if timer is not None:
+                    timer.start()
 
         def success():
+            self._preset_sync_inflight = False
+            if not (
+                captured.get("sample_gen") == queued_gen == getattr(self, "_pl_lease_gen", 0)
+                and captured["edit_seq"] == getattr(self, "_pl_edit_seq", 0)
+                and self.active_preset_id() == captured["preset_id"]
+            ):
+                retry_if_dirty()
+                return
             values = captured.get("values") or {}
             if not values:
+                retry_if_dirty()
                 return
+            if self._program320_baseline() is not None:
+                prev = find_preset(load_settings().get("presets") or [], preset_id)
+                prev_values = (prev or {}).get("values") or {}
+                values = project_mode_320(values, "mode_320" in prev_values, prev_values.get("mode_320"))
             if self._flush_pending_preset_sync_with_snapshot(preset_id, values):
                 self._refresh_preset_views()
 
-        self._run_adb_action("保存到当前预设", operation, success)
+        def failure():
+            self._preset_sync_inflight = False
+            retry_if_dirty()
+
+        try:
+            self._run_adb_action("保存到当前预设", operation, success, failure)
+        except Exception:
+            failure()
+            raise
 
     # ===== 当前预设的展示与切换 =====
 
@@ -1606,12 +1765,22 @@ class DisplayFeaturesMixin:
         captured = {}
 
         def operation():
-            captured["values"] = self._read_picture_values()
+            with self.adb.transaction():
+                captured["lease_gen"] = getattr(self, "_pl_lease_gen", 0)
+                before_mode = self._program320_baseline()
+                values = self._read_picture_values()
+                captured["values"] = (
+                    project_mode_320(values, True, before_mode)
+                    if values and before_mode is not None else values
+                )
 
         def success():
             values = captured.get("values") or {}
             if not values:
                 self.log("没能读到当前设置，预设未创建")
+                return
+            if captured["lease_gen"] != getattr(self, "_pl_lease_gen", 0):
+                self.log("显示模式切换中，请稍后再保存预设")
                 return
             leaving_baseline = not self.active_preset_id()
             presets = load_settings().get("presets") or []
@@ -1668,6 +1837,7 @@ class DisplayFeaturesMixin:
         # 改动写回当前预设的去抖定时器：滑条松手到真正回读之间留一段，
         # 免得连点几个控件就来回读好几次设备。
         self._preset_sync_dirty = False
+        self._preset_sync_inflight = False
         self._preset_sync_timer = QTimer(self)
         self._preset_sync_timer.setSingleShot(True)
         self._preset_sync_timer.setInterval(1200)
@@ -1680,6 +1850,14 @@ class DisplayFeaturesMixin:
         还在就补执行，已经出了时间段就自然什么都不做（下一次 tick 命中为空）。
         """
         if getattr(self, "_cleanup_done", False) or getattr(self, "_windows_session_ending", False):
+            return
+        if self._program320_enabled() and (
+            self._has_pending_preset_sync() or getattr(self, "_preset_sync_inflight", False)
+        ):
+            timer = getattr(self, '_preset_sync_timer', None)
+            if (timer is not None and not timer.isActive() and self.adb_connected
+                    and not getattr(self, '_preset_sync_inflight', False)):
+                timer.start()
             return
         if self._auto_task_checking or self._adb_channel_busy():
             return
@@ -1787,6 +1965,11 @@ class DisplayFeaturesMixin:
             name = preset.get("name") or preset_id
             label = f"自动任务：{name}"
             target_active = preset_id
+        if previous_task_id is None:
+            self._pl_task_chain_strip_320 = self._program320_enabled()
+        strip_now = getattr(self, "_pl_task_chain_strip_320", self._program320_enabled())
+        self._pl_task_chain_strip_320 = strip_now
+        values = strip_mode_320_values(values) if strip_now else dict(values)
         self.log(f"{label}{window}")
         task_id = task.get("id")
         prev_task = self._find_task(previous_task_id) if previous_task_id else None
@@ -1800,7 +1983,7 @@ class DisplayFeaturesMixin:
         def remember(snapshot):
             # 快照先暂存，待应用成功后才落盘并覆盖前一个任务的槽位
             pending_snapshot["value"] = {
-                "values": snapshot,
+                "values": strip_mode_320_values(snapshot) if strip_now else dict(snapshot),
                 "at": time.strftime("%Y-%m-%d %H:%M:%S"),
                 "active_preset_id": self.active_preset_id(),
             }
@@ -1809,6 +1992,12 @@ class DisplayFeaturesMixin:
             if result is None:
                 return
             snapshot_to_store = carried_snapshot or pending_snapshot.get("value")
+            if snapshot_to_store is not None:
+                snapshot_to_store = dict(snapshot_to_store)
+                snapshot_values = snapshot_to_store.get("values") or {}
+                snapshot_to_store["values"] = (
+                    strip_mode_320_values(snapshot_values) if strip_now else dict(snapshot_values)
+                )
             tasks = load_settings().get("auto_tasks") or []
             for item in tasks:
                 if not isinstance(item, dict):
@@ -1850,10 +2039,15 @@ class DisplayFeaturesMixin:
         task = self._find_task(task_id)
         snapshot = task.get("snapshot") if isinstance(task, dict) else None
         values = snapshot.get("values") if isinstance(snapshot, dict) else None
+        strip_restore = getattr(self, "_pl_task_chain_strip_320", self._program320_enabled())
+        if values:
+            values = strip_mode_320_values(values) if strip_restore else dict(values)
         if not values:
             self.log("自动任务时段结束，但没有记录到可还原的快照")
             self._clear_task_snapshot(task_id)
             self._auto_task_active_id = None
+            if hasattr(self, "_pl_task_chain_strip_320"):
+                del self._pl_task_chain_strip_320
             return
         self.log("自动任务时段结束，正在还原之前的设置")
         prior_active = snapshot.get("active_preset_id")
@@ -1864,12 +2058,21 @@ class DisplayFeaturesMixin:
             # 仅在还原成功后清空任务快照与活动态，并还原"当前预设"
             self._clear_task_snapshot(task_id)
             self._auto_task_active_id = None
+            if hasattr(self, "_pl_task_chain_strip_320"):
+                del self._pl_task_chain_strip_320
             update_settings({"active_preset_id": prior_active})
             self._refresh_preset_views()
 
         # 不动 preset_snapshot —— 那是"手动应用预设"的撤销槽，自动任务不该覆盖它。
         self._apply_picture_values(values, "自动任务结束：还原设置", quiet=True,
                                    on_finished=finished)
+
+    def _program320_enabled(self):
+        controller = getattr(self, "_program320_controller", None)
+        config = getattr(controller, "config", None)
+        if not isinstance(config, dict):
+            config = load_settings().get("program_320") or {}
+        return bool(config.get("enabled"))
 
     def trigger_adjust_hotkey(self, rule):
         if not getattr(self, "adb_connected", False):
@@ -2539,6 +2742,8 @@ class DisplayFeaturesMixin:
         self._adb_busy_until = max(getattr(self, "_adb_busy_until", 0.0), time.monotonic() + seconds)
 
     def _adb_channel_busy(self):
+        if getattr(self, "_pl_mode_transition_active", False):
+            return True
         if time.monotonic() < getattr(self, "_adb_busy_until", 0.0):
             return True
         if getattr(self, "_page_loading", None):
@@ -4472,11 +4677,39 @@ class DisplayFeaturesMixin:
         """获取当前输入源"""
         return self.adb.get("mitv.tvplayer.hdmi.last.source", check=check)
 
-    def _320(self, on):
-        if not self.check_connection(): return
-        self._mark_adb_busy(2.5)
-        self._suppress_display_change_refresh(3.0)
+    def _320(self, on, origin="manual", *, manual_token=None):
+        if not self._manual_320_token_is_current(manual_token):
+            self._end_manual_320(manual_token)
+            return
         previous = self._take_control_previous("mode_320")
+        if origin == "manual":
+            try:
+                manual_token = self._begin_manual_320(on)
+            except Exception as exc:
+                self._restore_control_state("mode_320", previous)
+                self.log(f"320Hz 手动交接失败，操作已取消：{exc}")
+                return
+        ended = False
+
+        def end_manual():
+            nonlocal ended
+            if not ended:
+                ended = True
+                self._end_manual_320(manual_token)
+
+        try:
+            if getattr(self, "_cleanup_done", False) or not self.check_connection():
+                try:
+                    self._restore_control_state("mode_320", previous)
+                finally:
+                    end_manual()
+                return
+            self._mark_adb_busy(2.5)
+            self._suppress_display_change_refresh(3.0)
+        except Exception:
+            end_manual()
+            raise
+        outcome = {}
 
         def operation():
             with _batch_tx(
@@ -4487,6 +4720,9 @@ class DisplayFeaturesMixin:
                     "g_video__freesync_switch",
                 ),
             ):
+                if not self._manual_320_token_is_current(manual_token):
+                    outcome["stale"] = True
+                    return
                 src = str(self._get_input_source(check=True)).strip()
                 if src in ("29", "30"):
                     self.adb.jni_set("g_fusion_picture__dp_edid_version", 3 if on else 2, check=True)
@@ -4509,17 +4745,30 @@ class DisplayFeaturesMixin:
                 self.adb.refresh_pq(check=True)
 
         def success():
-            self.log(f"320Hz: {'开' if on else '关'}")
-            self.current_vals["mode_320"] = 1 if on else 0
-            self._note_picture_change()
-            self._optimistic_highlight("mode_320", 1 if on else 0)
-            # 切换 EDID 版本会连带影响刷新率 / FreeSync / 画面参数，延迟刷新画面页和游戏页以回读真实值
-            self._refresh_pages(("picturePage", "gamePage"), delay_ms=1500, force=True)
+            try:
+                if outcome.get("stale") or not self._manual_320_token_is_current(manual_token):
+                    return
+                self.log(f"320Hz: {'开' if on else '关'}")
+                self.current_vals["mode_320"] = 1 if on else 0
+                self._note_picture_change()
+                self._optimistic_highlight("mode_320", 1 if on else 0)
+                # 切换 EDID 版本会连带影响刷新率 / FreeSync / 画面参数，延迟刷新画面页和游戏页以回读真实值
+                self._refresh_pages(("picturePage", "gamePage"), delay_ms=1500, force=True)
+            finally:
+                end_manual()
 
         def failure():
-            self._restore_control_state("mode_320", previous)
+            try:
+                if self._manual_320_token_is_current(manual_token):
+                    self._restore_control_state("mode_320", previous)
+            finally:
+                end_manual()
 
-        self._run_adb_action("320Hz", operation, success, failure)
+        try:
+            self._run_adb_action("320Hz", operation, success, failure)
+        except Exception:
+            end_manual()
+            raise
 
     def _fsync(self, on):
         previous = self._take_control_previous("freesync")

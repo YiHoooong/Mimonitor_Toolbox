@@ -242,6 +242,9 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
         self._daemon_watch_debounce_timer.setInterval(300)
         self._daemon_watch_debounce_timer.timeout.connect(self._flush_watched_page_refreshes)
         self.initialize_preset_features()
+        if sys.platform == 'win32':
+            from .program320_controller import Program320Controller
+            self._program320_controller = Program320Controller(self)
         self._preset_sync()
         # 顶部指示条：显示当前使用的预设（无按钮）
         self._preset_banner = CurrentPresetBanner(self)
@@ -584,9 +587,12 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
     def nativeEvent(self, eventType, message):
         if sys.platform == "win32" and eventType == b"windows_generic_MSG" and user32:
             msg = ctypes.wintypes.MSG.from_address(int(message))
+            controller = vars(self).get('_program320_controller')
             if msg.message == WM_QUERYENDSESSION:
                 self._windows_session_ending = True
                 block_adb_spawns()
+                if controller:
+                    controller.suspend(True)
                 return True, 1
             if msg.message == WM_ENDSESSION:
                 if msg.wParam:
@@ -595,6 +601,8 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
                 else:
                     self._windows_session_ending = False
                     unblock_adb_spawns()
+                    if controller:
+                        controller.suspend(False)
                 return True, 0
             if msg.message == WM_HOTKEY:
                 hotkey_id = msg.wParam
@@ -606,6 +614,9 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
                         action = payload.get("action") if isinstance(payload, dict) else payload
                         self.trigger_hotkey_action(action)
                 return True, 0
+            if controller and msg.message == 0x0218 and msg.wParam in (4, 18):
+                # WM_POWERBROADCAST: PBT_APMSUSPEND / PBT_APMRESUMEAUTOMATIC
+                controller.suspend(msg.wParam == 4)
             if dispatch_power_broadcast(
                 msg.message,
                 msg.wParam,
@@ -693,6 +704,9 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
 
 
     def cleanup_before_exit(self):
+        controller = getattr(self, '_program320_controller', None)
+        if controller:
+            controller.shutdown()
         if getattr(self, "_cleanup_done", False):
             return
         self._cleanup_done = True
@@ -791,6 +805,14 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
 
     def force_exit(self):
         self.is_forcing_exit = True
+        controller = getattr(self, '_program320_controller', None)
+        if controller:
+            self._auto_task_timer.stop()
+            controller.request_quit(self._finish_program_exit)
+            return
+        App._finish_program_exit(self)
+
+    def _finish_program_exit(self):
         tray = getattr(self, "tray_icon", None)
         if tray is not None:
             tray.hide()
@@ -817,6 +839,10 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
             update_settings({"never_show_preset_edit_merged_notice": True})
 
     def closeEvent(self, event):
+        controller = getattr(self, '_program320_controller', None)
+        if controller and controller.quit_callback and not controller.closed:
+            event.ignore()
+            return
         if getattr(self, "is_forcing_exit", False) or getattr(self, "_cleanup_done", False):
             self.cleanup_before_exit()
             event.accept()
@@ -828,6 +854,9 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
             if behavior == "tray":
                 event.ignore()
                 self.hide()
+            elif controller:
+                event.ignore()
+                self.force_exit()
             else:
                 self.tray_icon.hide()
                 self.cleanup_before_exit()
@@ -860,6 +889,9 @@ class App(PagesMixin, DisplayFeaturesMixin, DeviceFeaturesMixin, FluentWindow):
                         QSystemTrayIcon.MessageIcon.Information,
                         3000
                     )
+                elif controller:
+                    event.ignore()
+                    self.force_exit()
                 else:
                     self.tray_icon.hide()
                     self.cleanup_before_exit()

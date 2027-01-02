@@ -414,8 +414,8 @@ class OsdHudTests(unittest.TestCase):
         screen = QApplication.screenAt(QCursor.pos()) or QApplication.primaryScreen()
         area = screen.availableGeometry()
         x, y = hud._target_pos()
-        self.assertEqual(y, area.y() + area.height() - hud.height() - 150)
-        self.assertEqual(x, area.x() + (area.width() - hud.width()) // 2)
+        self.assertEqual(y + hud.frame.y() + hud.frame.height(), area.y() + area.height() - 150)
+        self.assertEqual(x + hud.frame.x(), area.x() + (area.width() - 360) // 2)
 
     def test_countdown_argument_semantics_unchanged(self):
         """契约：countdown 为正 → 显示进度条；None/0 → 隐藏进度条。"""

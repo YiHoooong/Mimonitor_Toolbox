@@ -1192,7 +1192,10 @@ class DeviceFeaturesMixin:
         if hasattr(self.adb, "_reset_daemon_state"):
             self.adb._reset_daemon_state()
         ip = str(getattr(self.adb, "ip", "") or "").strip()
-        self.adb.ip = ""
+        # 联动事务可能在等待硬件回读。先发布断连意图，避免主线程等锁。
+        deferred = bool(ip and getattr(getattr(self, '_program320_controller', None), 'busy', False))
+        if not deferred:
+            self.adb.ip = ""
         status_signal = getattr(self, "status_signal", None)
         if (
             status_signal is not None
@@ -1204,6 +1207,11 @@ class DeviceFeaturesMixin:
             self.log(f"正在断开与 {ip} 的连接...")
 
             def do():
+                if deferred:
+                    with self.adb.transaction():
+                        if getattr(self, '_connection_intent_generation', 0) != intent_generation:
+                            return
+                        self.adb.ip = ''
                 if getattr(self, "_connection_intent_generation", 0) != intent_generation:
                     return
                 adb_run(["disconnect", format_adb_serial(ip)])

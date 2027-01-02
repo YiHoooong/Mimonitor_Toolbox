@@ -490,13 +490,13 @@ class Adb:
     @ip.setter
     def ip(self, value):
         new_ip = str(value or "")
-        changed = False
-        with self._state_lock:
-            if new_ip != self._ip:
+        with self.transaction():
+            with self._state_lock:
+                if new_ip == self._ip:
+                    return
                 self._ip = new_ip
+                self.endpoint_generation = getattr(self, 'endpoint_generation', 0) + 1
                 self._media_volume_binder_verified = None
-                changed = True
-        if changed:
             self._reset_daemon_state()
 
     @property
